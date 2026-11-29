@@ -116,7 +116,7 @@ struct ContentView: View {
                             var lines = [String(format: "Discovery: %.2fs", discovery)]
                             for width in [1, 2, 4, 8].shuffled() {
                                 try Task.checkCancellation()
-                                let probe = EZShareClient()
+                                let probe = EZShareClient(transport: LocalCardTransport(maxConnections: width))
                                 await probe.diagnostics.reset()
                                 let start = ProcessInfo.processInfo.systemUptime
                                 var bytes = 0
