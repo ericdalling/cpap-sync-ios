@@ -72,11 +72,11 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sen
 
 public final class LocalCardTransport: CardTransport, @unchecked Sendable {
     private let session: URLSession
-    public init() {
+    public init(maxConnections: Int = 4) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 30
-        configuration.httpMaximumConnectionsPerHost = 4
+        configuration.httpMaximumConnectionsPerHost = min(8, max(1, maxConnections))
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpShouldSetCookies = false
