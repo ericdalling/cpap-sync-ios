@@ -93,7 +93,7 @@ struct ContentView: View {
                 }
 
                 Section("Read-only network benchmark") {
-                    Text("Samples up to four historical or current data files; discards downloaded bytes and does not change the backup.")
+                    Text("Samples up to 32 data files in randomized concurrency order; discards downloaded bytes and does not change the backup.")
                         .font(.footnote)
                     Text(benchmarkSummary).font(.footnote)
                     Button("Run network benchmark") {
@@ -103,18 +103,21 @@ struct ContentView: View {
                             var pending = [CardAddress.root]
                             var seen = Set<URL>()
                             var samples: [CardEntry] = []
-                            while let directory = pending.popLast(), seen.count < 20, samples.count < 4 {
+                            while let directory = pending.popLast(), seen.count < 40, samples.count < 32 {
                                 try Task.checkCancellation()
                                 guard seen.insert(directory).inserted else { continue }
                                 for entry in try await probe.list(directory) {
                                     if entry.isDirectory { pending.append(entry.url) }
-                                    else if directory != CardAddress.root && entry.name.lowercased().hasSuffix(".edf") && samples.count < 4 { samples.append(entry) }
+                                    else if directory != CardAddress.root && entry.name.lowercased().hasSuffix(".edf") && samples.count < 32 { samples.append(entry) }
                                 }
                             }
                             let discovery = ProcessInfo.processInfo.systemUptime - began
                             guard !samples.isEmpty else { benchmarkSummary = "No eligible sample files found"; return }
                             var lines = [String(format: "Discovery: %.2fs", discovery)]
-                            for width in [1, 2, 4] {
+                            for width in [1, 2, 4, 8].shuffled() {
+                                try Task.checkCancellation()
+                                let probe = EZShareClient(transport: LocalCardTransport(maxConnections: width))
+                                await probe.diagnostics.reset()
                                 let start = ProcessInfo.processInfo.systemUptime
                                 var bytes = 0
                                 for offset in stride(from: 0, to: samples.count, by: width) {
@@ -128,9 +131,10 @@ struct ContentView: View {
                                 }
                                 let seconds = ProcessInfo.processInfo.systemUptime - start
                                 lines.append(String(format: "%d concurrent: %d bytes, %.2fs, %.2f KB/s", width, bytes, seconds, Double(bytes)/max(seconds, 0.001)/1000))
+                                lines.append(await probe.diagnostics.summary())
                                 benchmarkSummary = lines.joined(separator: "\n")
                             }
-                            benchmarkSummary += "\n" + (await probe.diagnostics.summary())
+                            benchmarkSummary += "\nDiscovery HTTP: " + (await probe.diagnostics.summary())
                             status = "Benchmark complete."
                         }
                     }.disabled(operation != nil)

@@ -72,10 +72,11 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sen
 
 public final class LocalCardTransport: CardTransport, @unchecked Sendable {
     private let session: URLSession
-    public init() {
+    public init(maxConnections: Int = 4) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15
-        configuration.timeoutIntervalForResource = 120
+        configuration.timeoutIntervalForResource = 30
+        configuration.httpMaximumConnectionsPerHost = min(8, max(1, maxConnections))
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpShouldSetCookies = false
@@ -87,7 +88,17 @@ public final class LocalCardTransport: CardTransport, @unchecked Sendable {
         guard CardAddress.valid(url) else { throw CardError.invalidLink }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await withThrowingTaskGroup(of: (Data, URLResponse).self) { group in
+            let request = request
+            group.addTask { try await self.session.data(for: request) }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw CardError.badResponse }
+            return result
+        }
         guard let http = response as? HTTPURLResponse,
               http.url == url else { throw CardError.badResponse }
         guard http.statusCode == 200 else { throw CardError.httpStatus(http.statusCode) }
@@ -220,7 +231,7 @@ public struct EZShareClient: Sendable {
                 return data
             } catch {
                 await diagnostics.record(seconds: ProcessInfo.processInfo.systemUptime - began, bytes: 0, failed: true, timeout: (error as? URLError)?.code == .timedOut)
-                if error is CancellationError { throw CancellationError() }
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
                 let retryable: Bool
                 if let network = error as? URLError {
                     retryable = [.timedOut, .networkConnectionLost, .cannotConnectToHost,

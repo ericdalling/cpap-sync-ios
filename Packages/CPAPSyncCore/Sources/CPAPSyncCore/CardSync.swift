@@ -32,8 +32,8 @@ public struct SyncFailure: Error, LocalizedError, Sendable {
 public struct SyncOptions: Sendable {
     public let concurrentDownloads: Int
     public let forceFullRefresh: Bool
-    public init(concurrentDownloads: Int = 1, forceFullRefresh: Bool = false) {
-        self.concurrentDownloads = min(2, max(1, concurrentDownloads))
+    public init(concurrentDownloads: Int = 4, forceFullRefresh: Bool = false) {
+        self.concurrentDownloads = min(4, max(1, concurrentDownloads))
         self.forceFullRefresh = forceFullRefresh
     }
 }
@@ -64,6 +64,7 @@ public struct CardSync: Sendable {
         var pending: [(URL, URL, Int, String)] = [(CardAddress.root, root, 0, "")]
         var visited = Set<URL>()
         var entriesSeen = 0
+        var width = options.concurrentDownloads
         while let (remote, local, depth, relative) = pending.popLast() {
             try Task.checkCancellation()
             guard depth <= 32, visited.insert(remote).inserted, visited.count <= 10_000 else { throw CardError.limitExceeded }
@@ -74,7 +75,6 @@ public struct CardSync: Sendable {
             catch { throw SyncFailure(path: relative.isEmpty ? "root" : relative, details: error.localizedDescription) }
             report.discoverySeconds += now() - listingStart
             report.directories += 1
-            report.elapsed = now() - started
             report.elapsed = now() - started
                     await progress(report)
             var downloadItems: [(CardEntry, URL, String)] = []
@@ -113,13 +113,12 @@ public struct CardSync: Sendable {
                     }
                 }
             }
-            // Use at most two in-flight downloads per directory. Default is one
-            // until ez Share firmware concurrency is validated on real hardware.
+            // Bound parallel downloads and reduce concurrency after slow requests.
             try await withThrowingTaskGroup(of: (Int, Result<Data, Error>, TimeInterval).self) { group in
                 var index = 0
                 var inFlight = 0
                 func queue() async {
-                    while inFlight < options.concurrentDownloads && index < downloadItems.count {
+                    while inFlight < width && index < downloadItems.count {
                         let n = index
                         index += 1
                         inFlight += 1
@@ -141,6 +140,7 @@ public struct CardSync: Sendable {
                     guard let result = try await group.next() else { break }
                     inFlight -= 1
                     let item = downloadItems[result.0]
+                    if result.2 > 15 { width = max(1, width / 2) }
                     report.downloadSeconds += result.2
                     report.slowestDownload = max(report.slowestDownload, result.2)
                     let data: Data
