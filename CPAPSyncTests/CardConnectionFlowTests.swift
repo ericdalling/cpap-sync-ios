@@ -1,0 +1,127 @@
+import XCTest
+@testable import CPAPSync
+
+final class CardConnectionFlowTests: XCTestCase {
+    private let testCredentials = CardWiFiCredentials(ssid: "Fixture Network", password: "fixture-only")
+    private enum Unexpected: Error { case called }
+
+    @MainActor
+    func testReachableEndpointSkipsCredentialsAndJoin() async throws {
+        var transfers = 0
+        var stages: [CardConnectionStage] = []
+        let flow = CardConnectionFlow(probe: { true }, credentials: { throw Unexpected.called },
+                                      join: { _ in throw Unexpected.called },
+                                      leave: { _ in XCTFail("Must not disconnect an existing network") },
+                                      wait: { throw Unexpected.called })
+        try await flow.run(stage: { stages.append($0) }, transfer: { transfers += 1 })
+        XCTAssertEqual(transfers, 1)
+        XCTAssertEqual(stages.count, 1)
+        guard case .some(.checking) = stages.first else { return XCTFail("Expected initial reachability check") }
+    }
+
+    @MainActor
+    func testTemporaryJoinWaitsForReachabilityThenTransfersAndLeaves() async throws {
+        var events: [String] = []
+        var probes = 0
+        let flow = CardConnectionFlow(probe: {
+            probes += 1
+            events.append("probe")
+            return probes == 3
+        }, credentials: { self.testCredentials }, join: {
+            XCTAssertEqual($0, self.testCredentials)
+            events.append("join")
+            return .temporary
+        }, leave: {
+            XCTAssertEqual($0, self.testCredentials.ssid)
+            events.append("leave")
+        }, wait: { events.append("wait") })
+        try await flow.run(stage: { _ in }, transfer: { events.append("transfer") })
+        XCTAssertEqual(events, ["probe", "join", "probe", "wait", "probe", "transfer", "leave"])
+    }
+
+    @MainActor
+    func testAlreadyAssociatedIsNotRemoved() async throws {
+        var probes = 0
+        var transferred = false
+        let flow = CardConnectionFlow(probe: { probes += 1; return probes == 2 },
+                                      credentials: { self.testCredentials },
+                                      join: { _ in .alreadyAssociated },
+                                      leave: { _ in XCTFail("Must not remove a manually configured network") },
+                                      wait: { throw Unexpected.called })
+        try await flow.run(stage: { _ in }, transfer: { transferred = true })
+        XCTAssertTrue(transferred)
+    }
+
+    @MainActor
+    func testDeniedJoinNeverTransfersOrLeaves() async {
+        let flow = CardConnectionFlow(probe: { false }, credentials: { self.testCredentials },
+                                      join: { _ in throw CardConnectionError.denied },
+                                      leave: { _ in XCTFail("No network was configured") },
+                                      wait: { throw Unexpected.called })
+        do {
+            try await flow.run(stage: { _ in }, transfer: { XCTFail("Must not transfer") })
+            XCTFail("Expected denial")
+        } catch {
+            XCTAssertEqual(error as? CardConnectionError, .denied)
+        }
+    }
+
+    @MainActor
+    func testMissingCredentialsNeedsSetupOnlyAfterProbeFails() async {
+        let flow = CardConnectionFlow(probe: { false }, credentials: { nil },
+                                      join: { _ in throw Unexpected.called },
+                                      leave: { _ in XCTFail("No network was configured") },
+                                      wait: { throw Unexpected.called })
+        do {
+            try await flow.run(stage: { _ in }, transfer: { XCTFail("Must not transfer") })
+            XCTFail("Expected setup")
+        } catch {
+            XCTAssertEqual(error as? CardConnectionError, .setupRequired)
+        }
+    }
+
+    @MainActor
+    func testReachabilityTimeoutStopsAndReleasesTemporaryJoin() async {
+        var probes = 0
+        var waits = 0
+        var left: [String] = []
+        let flow = CardConnectionFlow(probe: { probes += 1; return false },
+                                      credentials: { self.testCredentials }, join: { _ in .temporary },
+                                      leave: { left.append($0) }, wait: { waits += 1 }, attempts: 3)
+        do {
+            try await flow.run(stage: { _ in }, transfer: { XCTFail("Must not transfer") })
+            XCTFail("Expected bounded failure")
+        } catch {
+            XCTAssertEqual(error as? CardConnectionError, .unavailable)
+        }
+        XCTAssertEqual(probes, 4)
+        XCTAssertEqual(waits, 2)
+        XCTAssertEqual(left, [testCredentials.ssid])
+    }
+
+    @MainActor
+    func testCancellationDuringJoinReleasesOwnedConfigurationWithoutTransfer() async {
+        var left: [String] = []
+        let flow = CardConnectionFlow(probe: { false }, credentials: { self.testCredentials }, join: { _ in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return .temporary
+        }, leave: { left.append($0) }, wait: { throw Unexpected.called })
+        let operation = Task { @MainActor in
+            try await flow.run(stage: { _ in }, transfer: { XCTFail("Must not transfer after cancel") })
+        }
+        do {
+            try await operation.value
+            XCTFail("Expected cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(left, [testCredentials.ssid])
+    }
+
+    func testEmptyPasswordMeansOpenNetworkButShortPasswordIsInvalid() {
+        XCTAssertTrue(CardWiFiCredentials(ssid: "Fixture AP", password: "").isValid)
+        XCTAssertFalse(CardWiFiCredentials(ssid: "Fixture AP", password: "short").isValid)
+        XCTAssertFalse(CardWiFiCredentials(ssid: String(repeating: "é", count: 17), password: "").isValid)
+        XCTAssertFalse(CardWiFiCredentials(ssid: "   ", password: "").isValid)
+    }
+}

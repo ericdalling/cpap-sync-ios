@@ -1,0 +1,180 @@
+import Foundation
+import NetworkExtension
+import Security
+import SwiftUI
+import CPAPSyncCore
+
+enum CardWiFi {
+    private static var keychainQuery: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.ericdalling.cpapsync.card-wifi",
+         kSecAttrAccount as String: "ez-share"]
+    }
+
+    static func loadCredentials() throws -> CardWiFiCredentials? {
+        var query = keychainQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = value as? Data,
+              let credentials = try? JSONDecoder().decode(CardWiFiCredentials.self, from: data) else {
+            throw CardConnectionError.credentialStorage
+        }
+        return credentials
+    }
+
+    static func saveCredentials(_ credentials: CardWiFiCredentials) throws {
+        guard credentials.isValid else { throw CardConnectionError.invalidCredentials }
+        let data = try JSONEncoder().encode(credentials)
+        let update = [kSecValueData as String: data]
+        var status = SecItemUpdate(keychainQuery as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = keychainQuery
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw CardConnectionError.credentialStorage }
+    }
+
+    static func forgetCredentials() throws {
+        let status = SecItemDelete(keychainQuery as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw CardConnectionError.credentialStorage
+        }
+    }
+
+    @MainActor
+    static func flow() -> CardConnectionFlow {
+        CardConnectionFlow(probe: reachable, credentials: loadCredentials, join: join,
+                           leave: { NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: $0) },
+                           wait: { try await Task.sleep(for: .milliseconds(500)) })
+    }
+
+    @MainActor
+    private static func join(_ credentials: CardWiFiCredentials) async throws -> CardConnectionFlow.JoinResult {
+        #if targetEnvironment(simulator)
+        throw CardConnectionError.unavailable
+        #else
+        let configuration = credentials.password.isEmpty
+            ? NEHotspotConfiguration(ssid: credentials.ssid)
+            : NEHotspotConfiguration(ssid: credentials.ssid, passphrase: credentials.password, isWEP: false)
+        configuration.joinOnce = true
+        do {
+            // iOS owns the consent prompt. Wait for its result even if our task was cancelled,
+            // so a completed temporary join can be released without starting a transfer.
+            try await NEHotspotConfigurationManager.shared.apply(configuration)
+            return .temporary
+        } catch {
+            try Task.checkCancellation()
+            let failure = error as NSError
+            guard failure.domain == NEHotspotConfigurationErrorDomain,
+                  let code = NEHotspotConfigurationError(rawValue: failure.code) else {
+                throw CardConnectionError.unavailable
+            }
+            switch code {
+            case .alreadyAssociated: return .alreadyAssociated
+            case .userDenied: throw CardConnectionError.denied
+            case .invalidSSID, .invalidWPAPassphrase: throw CardConnectionError.invalidCredentials
+            case .applicationIsNotInForeground: throw CardConnectionError.foreground
+            case .systemDenied, .userUnauthorized: throw CardConnectionError.permission
+            default: throw CardConnectionError.unavailable
+            }
+        }
+        #endif
+    }
+
+    private static func reachable() async throws -> Bool {
+        let transport = LocalCardTransport(maxConnections: 1)
+        do {
+            return try await withThrowingTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    let root = CardAddress.root
+                    let data = try await transport.get(root)
+                    guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                        return false
+                    }
+                    _ = try DirectoryParser.parse(html, relativeTo: root)
+                    return true
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(2))
+                    return false
+                }
+                defer { group.cancelAll() }
+                return try await group.next() ?? false
+            }
+        } catch {
+            try Task.checkCancellation()
+            // iOS may surface disabled Local Network access as a generic unreachable
+            // network error, so the fallback also calls out checking that permission.
+            return false
+        }
+    }
+}
+
+struct CardWiFiSettings: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var ssid = ""
+    @State private var password = ""
+    @State private var hasSaved = false
+    @State private var error: String?
+
+    let saved: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("ez Share Wi-Fi") {
+                    TextField("Network name (SSID)", text: $ssid)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    SecureField("Wi-Fi password", text: $password)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Text("Leave the password blank for an open network. Otherwise enter the card’s 8–63 character Wi-Fi password.")
+                        .font(.footnote)
+                    if let error { Text(error).foregroundStyle(.red) }
+                }
+                if hasSaved {
+                    Button("Forget saved credentials", role: .destructive) {
+                        do {
+                            try CardWiFi.forgetCredentials()
+                            hasSaved = false
+                            ssid = ""
+                            password = ""
+                            error = nil
+                        } catch { self.error = error.localizedDescription }
+                    }
+                }
+                Section {
+                    Text("Credentials stay in this device’s Keychain. To join manually, use Settings → Wi-Fi and allow Local Network access.")
+                        .font(.footnote)
+                }
+            }
+            .navigationTitle("Card Wi-Fi Settings")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        do {
+                            try CardWiFi.saveCredentials(.init(ssid: ssid, password: password))
+                            dismiss()
+                            saved()
+                        } catch { self.error = error.localizedDescription }
+                    }
+                    .disabled(!CardWiFiCredentials(ssid: ssid, password: password).isValid)
+                }
+            }
+            .onAppear {
+                do {
+                    if let credentials = try CardWiFi.loadCredentials() {
+                        ssid = credentials.ssid
+                        password = credentials.password
+                        hasSaved = true
+                    }
+                } catch { self.error = error.localizedDescription }
+            }
+        }
+    }
+}
