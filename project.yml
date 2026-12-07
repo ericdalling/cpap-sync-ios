@@ -16,6 +16,10 @@ targets:
     type: application
     platform: iOS
     sources: [CPAPSync]
+    entitlements:
+      path: CPAPSync/Generated.entitlements
+      properties:
+        com.apple.developer.networking.HotspotConfiguration: true
     dependencies:
       - package: CPAPSyncCore
     info:
