@@ -4,7 +4,10 @@ import UniformTypeIdentifiers
 import CPAPSyncCore
 
 struct ContentView: View {
-    @State private var status = "Join the ez Share Wi-Fi network in Settings before connecting."
+    @State private var status = "Tap Start Sync to check the card and join its Wi-Fi if needed."
+    @State private var showWiFiSettings = false
+    @State private var setupForSync = false
+    @State private var restartAfterSetup = false
     @State private var entries: [CardEntry] = []
     @State private var report = SyncReport()
     @State private var operation: Task<Void, Never>?
@@ -30,8 +33,13 @@ struct ContentView: View {
                 Section("Connect to ez Share") {
                     Label("Card address: \(CardAddress.host)", systemImage: "wifi")
                         .font(.subheadline)
-                    Text("In iPhone Settings → Wi-Fi, join your ez Share card. Return here and test the connection. Keep this app open during sync.")
+                    Text("Keep this app open during sync. If automatic join doesn’t work, join the card in Settings → Wi-Fi and allow Local Network access.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    Button("Card Wi-Fi Settings") {
+                        setupForSync = false
+                        showWiFiSettings = true
+                    }
+                    .disabled(operation != nil)
                     Text(status)
                         .accessibilityIdentifier("syncStatus")
                     Button("Test connection / list root") {
@@ -55,20 +63,7 @@ struct ContentView: View {
                     Text("Files: \(report.files) · Updated: \(report.changed) · Unchanged: \(report.unchanged) · Skipped downloads: \(report.skipped)")
                         .accessibilityIdentifier("syncCounts")
                     Text("Read: \(ByteCountFormatter.string(fromByteCount: Int64(report.bytes), countStyle: .file))")
-                    Button("Sync CPAP data") {
-                        completed = false
-                        report = SyncReport()
-                        start {
-                            await client.diagnostics.reset()
-                            syncStarted = ProcessInfo.processInfo.systemUptime
-                            defer { syncStarted = nil }
-                            report = try await CardSync(client: client).sync(to: backup, options: SyncOptions(forceFullRefresh: forceRefresh)) { update in
-                                await MainActor.run { report = update }
-                            }
-                            completed = true
-                            status = "Sync complete. Export the folder, then reconnect to your normal Wi-Fi."
-                        }
-                    }
+                    Button("Start Sync", action: beginSync)
                     .accessibilityIdentifier("syncButton")
                     .disabled(operation != nil)
                     Button("Cancel sync") { operation?.cancel() }
@@ -161,6 +156,16 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("CPAP Sync")
+            .sheet(isPresented: $showWiFiSettings, onDismiss: {
+                let resume = restartAfterSetup
+                restartAfterSetup = false
+                setupForSync = false
+                if resume { beginSync() }
+            }) {
+                CardWiFiSettings {
+                    restartAfterSetup = setupForSync
+                }
+            }
             .confirmationDialog("Delete downloaded data from this iPhone? The SD card will not be modified.", isPresented: $resetConfirmation) {
                 Button("Delete local backup", role: .destructive) {
                     do {
@@ -196,6 +201,40 @@ struct ContentView: View {
     }
 
     @MainActor
+    private func beginSync() {
+        guard operation == nil else { return }
+        start {
+            do {
+                try await CardWiFi.flow().run(stage: { stage in
+                    switch stage {
+                    case .checking: status = "Checking the local card…"
+                    case .requestingJoin: status = "Waiting for iOS to join the card’s Wi-Fi…"
+                    case .waitingForCard: status = "Wi-Fi checked. Waiting for the card to respond…"
+                    }
+                }, transfer: {
+                    completed = false
+                    report = SyncReport()
+                    status = "Downloading CPAP files from the card…"
+                    await client.diagnostics.reset()
+                    try Task.checkCancellation()
+                    syncStarted = ProcessInfo.processInfo.systemUptime
+                    defer { syncStarted = nil }
+                    report = try await CardSync(client: client).sync(to: backup, options: SyncOptions(forceFullRefresh: forceRefresh)) { update in
+                        await MainActor.run { report = update }
+                    }
+                    try Task.checkCancellation()
+                    completed = true
+                })
+                status = "Sync complete. Export the folder. If needed, reconnect to your normal Wi-Fi."
+            } catch CardConnectionError.setupRequired {
+                status = CardConnectionError.setupRequired.localizedDescription
+                setupForSync = true
+                showWiFiSettings = true
+            }
+        }
+    }
+
+    @MainActor
     private func start(_ work: @escaping @MainActor () async throws -> Void) {
         status = "Working…"
         operation = Task {
@@ -204,6 +243,8 @@ struct ContentView: View {
                 try await work()
             } catch is CancellationError {
                 status = "Cancelled. Previously downloaded complete files were retained."
+            } catch let error as CardConnectionError {
+                status = error.localizedDescription
             } catch let error as CardError {
                 status = error.localizedDescription
             } catch {
