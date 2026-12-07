@@ -8,10 +8,11 @@ struct ContentView: View {
     @State private var entries: [CardEntry] = []
     @State private var report = SyncReport()
     @State private var operation: Task<Void, Never>?
-    @State private var exportFolder = false
+    @State private var pickingExport = false
     @State private var resetConfirmation = false
-    @State private var completed = false
-    @State private var forceRefresh = false
+    @AppStorage("syncDestinationBookmark") private var destinationBookmark: Data?
+    @State private var selectDestination = false
+    @State private var pickerStartsSync = false
     @State private var networkSummary = "No measurements yet"
     @State private var benchmarkSummary = "Not run"
     @State private var syncStarted: Double?
@@ -50,32 +51,40 @@ struct ContentView: View {
                 Section("Sync CPAP files") {
                     Text("Read-only download. Nothing is deleted or changed on the card.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Toggle("Force full refresh", isOn: $forceRefresh)
-                        .disabled(operation != nil)
                     Text("Files: \(report.files) · Updated: \(report.changed) · Unchanged: \(report.unchanged) · Skipped downloads: \(report.skipped)")
                         .accessibilityIdentifier("syncCounts")
                     Text("Read: \(ByteCountFormatter.string(fromByteCount: Int64(report.bytes), countStyle: .file))")
+                    Text("Destinations in iCloud Drive or other services may upload your files. Choose On My iPhone or On My iPad to keep them local.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button(destinationBookmark == nil ? "Choose Files folder" : "Change Files folder") {
+                        pickingExport = false
+                        pickerStartsSync = false
+                        selectDestination = true
+                    }
+                    .disabled(operation != nil)
                     Button("Sync CPAP data") {
-                        completed = false
-                        report = SyncReport()
-                        start {
-                            await client.diagnostics.reset()
-                            syncStarted = ProcessInfo.processInfo.systemUptime
-                            defer { syncStarted = nil }
-                            report = try await CardSync(client: client).sync(to: backup, options: SyncOptions(forceFullRefresh: forceRefresh)) { update in
-                                await MainActor.run { report = update }
+                        if let destinationBookmark {
+                            let directory = try? FilesSyncDestination.resolve(destinationBookmark)
+                            if let directory, directory.startAccessingSecurityScopedResource() {
+                                syncToFiles(directory)
+                                return
                             }
-                            completed = true
-                            status = "Sync complete. Export the folder, then reconnect to your normal Wi-Fi."
+                            status = "The saved Files folder is unavailable. Choose a folder again."
                         }
+                        pickingExport = false
+                        pickerStartsSync = true
+                        selectDestination = true
                     }
                     .accessibilityIdentifier("syncButton")
                     .disabled(operation != nil)
                     Button("Cancel sync") { operation?.cancel() }
                         .disabled(operation == nil)
-                    Button("Export folder to Files") { exportFolder = true }
+                    Button("Export existing app backup") {
+                        pickingExport = true
+                        selectDestination = true
+                    }
                         .accessibilityIdentifier("exportButton")
-                        .disabled(operation != nil || !completed)
+                        .disabled(operation != nil || !FileManager.default.fileExists(atPath: backup.path))
                     Button("Delete local backup", role: .destructive) {
                         resetConfirmation = true
                     }
@@ -169,29 +178,78 @@ struct ContentView: View {
                         }
                         try CardSync.clearIndex(for: backup)
                         report = SyncReport()
-                        completed = false
                         status = "Local backup deleted."
                     } catch {
                         status = "Could not delete local backup."
                     }
                 }
             }
-            .fileImporter(isPresented: $exportFolder, allowedContentTypes: [.folder]) { result in
+            .fileImporter(isPresented: $selectDestination, allowedContentTypes: [.folder]) { result in
+                if pickingExport {
+                    exportBackup(to: result)
+                    return
+                }
                 do {
-                    guard completed else {
-                        status = "Complete a sync before exporting."
-                        return
-                    }
                     let directory = try result.get()
-                    let scoped = directory.startAccessingSecurityScopedResource()
-                    defer { if scoped { directory.stopAccessingSecurityScopedResource() } }
-                    let target = directory.appendingPathComponent("CPAPData-\(UUID().uuidString)", isDirectory: true)
-                    try FileManager.default.copyItem(at: backup, to: target)
-                    status = "Exported to Files. Reconnect to normal Wi-Fi for SleepHQ."
+                    guard directory.startAccessingSecurityScopedResource() else {
+                        throw FilesSyncDestination.AccessError.unavailable
+                    }
+                    do {
+                        destinationBookmark = try FilesSyncDestination.bookmark(for: directory)
+                    } catch {
+                        directory.stopAccessingSecurityScopedResource()
+                        throw error
+                    }
+                    if pickerStartsSync { syncToFiles(directory) }
+                    else {
+                        directory.stopAccessingSecurityScopedResource()
+                        status = "Files folder selected."
+                    }
                 } catch {
-                    status = "Export failed. Select a writable location under On My iPhone."
+                    status = "No Files folder selected. Choose a writable folder to sync."
                 }
             }
+        }
+    }
+
+    private func exportBackup(to result: Result<URL, Error>) {
+        do {
+            guard FileManager.default.fileExists(atPath: backup.path) else {
+                status = "No app backup to export."
+                return
+            }
+            let directory = try result.get()
+            let scoped = directory.startAccessingSecurityScopedResource()
+            defer { if scoped { directory.stopAccessingSecurityScopedResource() } }
+            let target = directory.appendingPathComponent("CPAPData-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.copyItem(at: backup, to: target)
+            status = "Exported to Files. Reconnect to normal Wi-Fi for SleepHQ."
+        } catch {
+            status = "Export failed. Select a writable location under On My iPhone."
+        }
+    }
+
+    @MainActor
+    private func syncToFiles(_ directory: URL) {
+        report = SyncReport()
+        start {
+            defer { directory.stopAccessingSecurityScopedResource() }
+            await client.diagnostics.reset()
+            syncStarted = ProcessInfo.processInfo.systemUptime
+            defer { syncStarted = nil }
+            do {
+                report = try await CardSync(client: client).sync(toSelectedFolder: directory) { update in
+                    await MainActor.run { report = update }
+                }
+            } catch let error as CocoaError {
+                if [.fileNoSuchFile, .fileReadNoSuchFile, .fileReadNoPermission,
+                    .fileWriteNoPermission, .fileWriteVolumeReadOnly].contains(error.code) {
+                    status = "Cannot use this Files folder. Check access or choose another folder."
+                    return
+                }
+                throw error
+            }
+            status = "Sync complete. Your files are in the selected folder."
         }
     }
 

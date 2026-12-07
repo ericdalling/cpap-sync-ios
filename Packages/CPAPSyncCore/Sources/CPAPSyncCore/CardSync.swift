@@ -50,17 +50,33 @@ public struct CardSync: Sendable {
     // Skip only older DATALOG files with stable listing metadata and a verified
     // local index record. Re-download anything ambiguous. Writes stay atomic.
     public func sync(to root: URL, options: SyncOptions = SyncOptions(), progress: @Sendable (SyncReport) async -> Void = { _ in }) async throws -> SyncReport {
+        try await sync(to: root, selectedFolder: false, options: options, progress: progress)
+    }
+
+    /// The caller must hold access to the folder for the entire operation.
+    /// Existing provider files without a trustworthy remote validator are compared by bytes.
+    public func sync(toSelectedFolder root: URL, options: SyncOptions = SyncOptions(),
+                     progress: @Sendable (SyncReport) async -> Void = { _ in }) async throws -> SyncReport {
+        try await sync(to: root, selectedFolder: true, options: options, progress: progress)
+    }
+
+    private func sync(to root: URL, selectedFolder: Bool, options: SyncOptions,
+                      progress: @Sendable (SyncReport) async -> Void) async throws -> SyncReport {
         let fm = FileManager.default
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        try Self.rejectSymlink(root)
         var root = root
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try root.setResourceValues(values)
+        if selectedFolder {
+            try SelectedFolderStorage.validate(root)
+        } else {
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            try Self.rejectSymlink(root)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try root.setResourceValues(values)
+        }
         var report = SyncReport()
         let started = ProcessInfo.processInfo.systemUptime
         func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
-        var incrementalIndex = IncrementalIndex.load(for: root)
+        var incrementalIndex = selectedFolder ? IncrementalIndex() : IncrementalIndex.load(for: root)
         var pending: [(URL, URL, Int, String)] = [(CardAddress.root, root, 0, "")]
         var visited = Set<URL>()
         var entriesSeen = 0
@@ -89,6 +105,11 @@ public struct CardSync: Sendable {
                 let displayPath = relative.isEmpty ? entry.name : relative + "/" + entry.name
                 try Self.rejectSymlink(destination)
                 if entry.isDirectory {
+                    if selectedFolder {
+                        try SelectedFolderStorage.ensureDirectory(destination)
+                        pending.append((entry.url, destination, depth + 1, displayPath))
+                        continue
+                    }
                     var isDirectory: ObjCBool = false
                     if fm.fileExists(atPath: destination.path, isDirectory: &isDirectory) {
                         guard isDirectory.boolValue else { throw CardError.unsafePath }
@@ -101,7 +122,7 @@ public struct CardSync: Sendable {
                     // size: they must always be fetched and compared.
                     if entry.stamp == nil { report.metadataMissing += 1 } else { report.metadataPresent += 1 }
                     let stableDatalog = displayPath.uppercased().hasPrefix("DATALOG/")
-                    if stableDatalog && incrementalIndex.shouldSkip(displayPath, stamp: entry.stamp,
+                    if !selectedFolder && stableDatalog && incrementalIndex.shouldSkip(displayPath, stamp: entry.stamp,
                                                            file: destination, force: options.forceFullRefresh) {
                         report.files += 1
                         report.unchanged += 1
@@ -155,7 +176,10 @@ public struct CardSync: Sendable {
                     try Task.checkCancellation()
                     let localStart = now()
                     do {
-                        if let old = try? Data(contentsOf: item.1), old == data {
+                        if selectedFolder {
+                            if try SelectedFolderStorage.update(item.1, with: data) { report.changed += 1 }
+                            else { report.unchanged += 1 }
+                        } else if let old = try? Data(contentsOf: item.1), old == data {
                             report.unchanged += 1
                         } else {
                             #if os(iOS)
@@ -165,6 +189,9 @@ public struct CardSync: Sendable {
                             #endif
                             report.changed += 1
                         }
+                    } catch is CancellationError {
+                        group.cancelAll()
+                        throw CancellationError()
                     } catch {
                         group.cancelAll()
                         throw SyncFailure(path: item.2, details: error.localizedDescription)
@@ -172,7 +199,7 @@ public struct CardSync: Sendable {
                     report.localSeconds += now() - localStart
                     // Commit index only after the bytes are safely present. The
                     // manifest survives cancellation and allows resuming.
-                    if let stamp = item.0.stamp {
+                    if !selectedFolder, let stamp = item.0.stamp {
                         let indexStart = now()
                         do {
                             try incrementalIndex.record(item.2, stamp: stamp, file: item.1)
