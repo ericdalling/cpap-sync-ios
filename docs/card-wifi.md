@@ -8,6 +8,10 @@ iOS may prompt to join the configured Wi-Fi. The app requests a temporary join a
 
 The Wi-Fi join never grants the app access to an arbitrary remote host. This production path uses the existing supported address and read-only HTTP allowlist for `192.168.4.1`. If join fails, open Settings → Wi-Fi, join the card manually, and return to **Start Sync**. If iOS shows a captive sign-in screen, choose **Without Internet** if offered. Check **Local Network** permission and that the card is powered and nearby. A directory redirect is not a successful connection. The app does not follow HTTP redirects or treat a sign-in page as a file listing. A redirect after the Wi-Fi attempt may reflect captive handling or another responder at the same local address; it does not prove which Wi-Fi network iOS joined. Never share an app export or real CPAP data when filing a connection report.
 
+## Test connection from Card Wi-Fi Settings
+
+Tap **Test connection** to run a read-only directory check using the entered settings without saving them, listing names in the report, or starting a sync. If the card is already accessible, the result says the entered password was not tested. If iOS needs a temporary Wi-Fi join, the check waits for the card directory before reporting success and releases only a temporary configuration the app owns. The selectable report names the failed stage and distinguishes join rejection, timeouts, HTTP status (including redirects, which are not followed), and invalid directory responses. iOS does not always expose a distinct Local Network denial; an unreachable result does not prove which network is joined.
+
 ## Physical TestFlight acceptance for #5
 
 On an iPhone or iPad and a supported card, outside active therapy:

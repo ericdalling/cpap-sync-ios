@@ -105,11 +105,14 @@ enum CardWiFi {
                 }
                 group.addTask {
                     try await Task.sleep(for: .seconds(2))
-                    return .unreachable
+                    return .timedOut
                 }
                 defer { group.cancelAll() }
                 return try await group.next() ?? .unreachable
             }
+        } catch let error as URLError where error.code == .timedOut {
+            try Task.checkCancellation()
+            return .timedOut
         } catch CardError.httpStatus(let status) {
             try Task.checkCancellation()
             return .http(status)
@@ -128,6 +131,47 @@ struct CardWiFiSettings: View {
     @State private var password = ""
     @State private var hasSaved = false
     @State private var error: String?
+    @State private var testTask: Task<Void, Never>?
+    @State private var testStage: CardConnectionStage = .checking
+    @State private var testReport: String?
+
+    private var draft: CardWiFiCredentials { .init(ssid: ssid, password: password) }
+
+    private var stageLabel: String {
+        switch testStage {
+        case .checking: return "Checking the card’s directory"
+        case .requestingJoin: return "Requesting a temporary Wi-Fi join"
+        case .waitingForCard: return "Checking the directory after the Wi-Fi request"
+        }
+    }
+
+    private func testConnection() {
+        guard testTask == nil, draft.isValid else { return }
+        let entered = draft
+        testStage = .checking
+        testReport = nil
+        testTask = Task { @MainActor in
+            defer { testTask = nil }
+            do {
+                let result = try await CardWiFi.flow().test(draft: entered) { testStage = $0 }
+                try Task.checkCancellation()
+                switch result {
+                case .alreadyReachable:
+                    testReport = "Connected: the card directory is readable on the current connection. The entered password was not tested."
+                case .reachableAfterJoinRequest:
+                    testReport = "Connected: the card directory is readable after the Wi-Fi request."
+                }
+            } catch is CancellationError {
+                testReport = "Connection test canceled."
+            } catch {
+                // Only use fixed diagnostic strings and HTTP status, never arbitrary
+                // error details, network names, credentials, or directory entries.
+                let detail = (error as? CardConnectionError)?.errorDescription
+                    ?? "The connection test couldn’t finish. Try again or join the card manually in Settings → Wi-Fi."
+                testReport = "\(stageLabel): \(detail)"
+            }
+        }
+    }
 
     let saved: () -> Void
 
@@ -143,6 +187,22 @@ struct CardWiFiSettings: View {
                         .font(.footnote)
                     if let error { Text(error).foregroundStyle(.red) }
                 }
+                .disabled(testTask != nil)
+                Section("Connection check") {
+                    Button("Test connection", action: testConnection)
+                        .accessibilityIdentifier("wifiSettingsTestConnection")
+                        .disabled(testTask != nil || !draft.isValid)
+                    Text("Uses the settings above without saving them or starting a sync.")
+                        .font(.footnote)
+                    if testTask != nil {
+                        ProgressView(stageLabel)
+                        Button("Cancel test") { testTask?.cancel() }
+                    }
+                    if let testReport {
+                        Text(testReport).textSelection(.enabled)
+                            .accessibilityIdentifier("wifiSettingsConnectionResult")
+                    }
+                }
                 if hasSaved {
                     Button("Forget saved credentials", role: .destructive) {
                         do {
@@ -153,6 +213,7 @@ struct CardWiFiSettings: View {
                             error = nil
                         } catch { self.error = error.localizedDescription }
                     }
+                    .disabled(testTask != nil)
                 }
                 Section {
                     Text("Credentials stay in this device’s Keychain. To join manually, use Settings → Wi-Fi and allow Local Network access.")
@@ -161,7 +222,9 @@ struct CardWiFiSettings: View {
             }
             .navigationTitle("Card Wi-Fi Settings")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(testTask != nil)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         do {
@@ -170,9 +233,13 @@ struct CardWiFiSettings: View {
                             saved()
                         } catch { self.error = error.localizedDescription }
                     }
-                    .disabled(!CardWiFiCredentials(ssid: ssid, password: password).isValid)
+                    .disabled(testTask != nil || !draft.isValid)
                 }
             }
+            .interactiveDismissDisabled(testTask != nil)
+            .onDisappear { testTask?.cancel() }
+            .onChange(of: ssid) { _, _ in testReport = nil }
+            .onChange(of: password) { _, _ in testReport = nil }
             .onAppear {
                 do {
                     if let credentials = try CardWiFi.loadCredentials() {

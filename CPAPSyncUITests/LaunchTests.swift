@@ -15,6 +15,17 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(findAfterScrolling(app.staticTexts["appVersion"], in: app))
     }
 
+    func testCardWiFiSettingsShowsConnectionCheck() {
+        let app = XCUIApplication()
+        app.launch()
+        let settings = app.buttons["Card Wi-Fi Settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 15))
+        settings.tap()
+        let test = app.buttons["wifiSettingsTestConnection"]
+        XCTAssertTrue(findAfterScrolling(test, in: app))
+        XCTAssertTrue(app.buttons["Save"].exists)
+    }
+
     private func findAfterScrolling(_ element: XCUIElement, in app: XCUIApplication) -> Bool {
         if element.exists { return true }
         for _ in 0..<6 {

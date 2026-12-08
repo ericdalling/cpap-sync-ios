@@ -125,7 +125,7 @@ final class CardConnectionFlowTests: XCTestCase {
         var left: [String] = []
         let flow = CardConnectionFlow(probe: {
             probes += 1
-            return probes < 3 ? .http(303) : .unreachable
+            return probes < 3 ? .http(303) : .timedOut
         }, credentials: { self.testCredentials }, join: { _ in
             joined = true
             return .temporary
@@ -134,11 +134,50 @@ final class CardConnectionFlowTests: XCTestCase {
             try await flow.run(stage: { _ in }, transfer: { XCTFail("A redirect is not a card directory") })
             XCTFail("Expected redirect diagnosis")
         } catch {
-            XCTAssertEqual(error as? CardConnectionError, .directoryRedirect)
+            XCTAssertEqual(error as? CardConnectionError, .directoryRedirect(303))
         }
         XCTAssertTrue(joined)
         XCTAssertEqual(probes, 3)
         XCTAssertEqual(left, [testCredentials.ssid])
+    }
+
+    @MainActor
+    func testSettingsCheckUsesDraftAndReleasesOnlyTemporaryJoin() async throws {
+        var probes = 0
+        var released: [String] = []
+        let flow = CardConnectionFlow(probe: { probes += 1; return probes == 1 ? .unreachable : .ready },
+                                      credentials: { throw Unexpected.called }, join: {
+            XCTAssertEqual($0, self.testCredentials)
+            return .temporary
+        }, leave: { released.append($0) }, wait: { throw Unexpected.called })
+        let result = try await flow.test(draft: testCredentials, stage: { _ in })
+        XCTAssertEqual(result, .reachableAfterJoinRequest)
+        XCTAssertEqual(probes, 2)
+        XCTAssertEqual(released, [testCredentials.ssid])
+    }
+
+    @MainActor
+    func testSettingsCheckLabelsAlreadyReachableWithoutTestingPassword() async throws {
+        let flow = CardConnectionFlow(probe: { .ready }, credentials: { throw Unexpected.called },
+                                      join: { _ in throw Unexpected.called },
+                                      leave: { _ in XCTFail("Must preserve an existing connection") },
+                                      wait: { throw Unexpected.called })
+        let result = try await flow.test(draft: testCredentials, stage: { _ in })
+        XCTAssertEqual(result, .alreadyReachable)
+    }
+
+    @MainActor
+    func testSettingsCheckReportsDirectoryTimeoutAfterWiFiRequest() async {
+        let flow = CardConnectionFlow(probe: { .timedOut }, credentials: { throw Unexpected.called },
+                                      join: { _ in .alreadyAssociated },
+                                      leave: { _ in XCTFail("Must preserve an existing connection") },
+                                      wait: { throw Unexpected.called }, attempts: 1)
+        do {
+            _ = try await flow.test(draft: testCredentials, stage: { _ in })
+            XCTFail("Expected directory timeout")
+        } catch {
+            XCTAssertEqual(error as? CardConnectionError, .directoryTimeout)
+        }
     }
 
     func testEmptyPasswordMeansOpenNetworkButShortPasswordIsInvalid() {
