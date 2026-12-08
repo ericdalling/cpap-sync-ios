@@ -6,6 +6,7 @@ enum CardConnectionStage {
 
 enum CardConnectionError: LocalizedError, Equatable {
     case setupRequired, denied, invalidCredentials, unavailable, permission, foreground, credentialStorage
+    case joinFailed, directoryRedirect(Int), directoryHTTP(Int), invalidDirectory, directoryTimeout
 
     var errorDescription: String? {
         switch self {
@@ -17,8 +18,18 @@ enum CardConnectionError: LocalizedError, Equatable {
             return "Couldn’t join the card. Check the Wi-Fi name and password in Card Wi-Fi Settings, or try joining it manually."
         case .unavailable:
             return "The card didn’t respond. Check that it’s powered on and nearby, and allow Local Network access in Settings. If iOS shows a sign-in page, try joining manually in Settings → Wi-Fi and choose Without Internet if offered."
+        case .joinFailed:
+            return "iOS couldn’t configure the card’s Wi-Fi. Make sure the network is visible in Settings → Wi-Fi, or join it there manually."
+        case .directoryRedirect(let code):
+            return "The local address returned an HTTP \(code) redirect, not a card directory. The redirect was not followed. Check that iOS is on the ez Share Wi-Fi and choose Without Internet if offered."
+        case .directoryTimeout:
+            return "The card directory request timed out. Check that the card is powered and nearby, that you’re on its Wi-Fi, and that Local Network access is allowed."
+        case .directoryHTTP(let code):
+            return "The local directory returned HTTP \(code). Check that iOS is on the ez Share Wi-Fi and try Test connection."
+        case .invalidDirectory:
+            return "The local address didn’t return a valid card file list. Check that iOS is on the ez Share Wi-Fi and try Test connection."
         case .permission:
-            return "Allow Local Network access for CPAP Sync in Settings. You can also join the card manually in Settings → Wi-Fi."
+            return "iOS didn’t authorize this app to configure Wi-Fi. Try joining the card manually in Settings → Wi-Fi, then check Local Network access for CPAP Sync."
         case .foreground:
             return "Keep CPAP Sync open while connecting, or join the card manually in Settings → Wi-Fi."
         case .credentialStorage:
@@ -43,20 +54,49 @@ struct CardWiFiCredentials: Codable, Equatable {
 @MainActor
 struct CardConnectionFlow {
     enum JoinResult { case temporary, alreadyAssociated }
+    enum TestResult: Equatable { case alreadyReachable, reachableAfterJoinRequest }
 
-    var probe: () async throws -> Bool
+    enum ProbeResult: Equatable, Sendable {
+        case ready, unreachable, timedOut, http(Int), invalidDirectory
+
+        var diagnostic: CardConnectionError? {
+            switch self {
+            case .ready, .unreachable: return nil
+            case .http(let status) where [301, 302, 303, 307, 308].contains(status):
+                return .directoryRedirect(status)
+            case .http(let status): return .directoryHTTP(status)
+            case .invalidDirectory: return .invalidDirectory
+            case .timedOut: return .directoryTimeout
+            }
+        }
+    }
+
+    var probe: () async throws -> ProbeResult
     var credentials: () throws -> CardWiFiCredentials?
     var join: (CardWiFiCredentials) async throws -> JoinResult
     var leave: (String) -> Void
     var wait: () async throws -> Void
     var attempts = 6
 
+    /// Uses the entered draft, not Keychain. Never starts a transfer.
+    func test(draft: CardWiFiCredentials, stage: (CardConnectionStage) -> Void) async throws -> TestResult {
+        guard draft.isValid else { throw CardConnectionError.invalidCredentials }
+        var flow = self
+        flow.credentials = { draft }
+        var result: TestResult = .alreadyReachable
+        try await flow.run(stage: { current in
+            if case .requestingJoin = current { result = .reachableAfterJoinRequest }
+            stage(current)
+        }, transfer: {})
+        return result
+    }
+
     func run(stage: (CardConnectionStage) -> Void, transfer: () async throws -> Void) async throws {
         try Task.checkCancellation()
         stage(.checking)
         let alreadyReachable = try await probe()
         try Task.checkCancellation()
-        if alreadyReachable {
+        if alreadyReachable == .ready {
             try await transfer()
             return
         }
@@ -69,16 +109,22 @@ struct CardConnectionFlow {
         try Task.checkCancellation()
 
         stage(.waitingForCard)
+        var lastDirectoryError: CardConnectionError?
         for attempt in 0..<attempts {
             let reachable = try await probe()
             try Task.checkCancellation()
-            if reachable {
+            if reachable == .ready {
                 try await transfer()
                 return
+            }
+            if let diagnostic = reachable.diagnostic {
+                if diagnostic != .directoryTimeout || lastDirectoryError == nil {
+                    lastDirectoryError = diagnostic
+                }
             }
             if attempt + 1 < attempts { try await wait() }
             try Task.checkCancellation()
         }
-        throw CardConnectionError.unavailable
+        throw lastDirectoryError ?? CardConnectionError.unavailable
     }
 }
