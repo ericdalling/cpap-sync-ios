@@ -7,4 +7,7 @@ grep -Fq '"${archive[@]}" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO archi
 grep -Fq '"signingStyle": mode' scripts/release.sh
 grep -Fq '"method": "app-store-connect"' scripts/release.sh
 grep -Fq 'xcodebuild -exportArchive' scripts/release.sh
+grep -Fq 'verify_hotspot_entitlement CPAPSync/Generated.entitlements' scripts/release.sh
+grep -Fq 'verify_signed_hotspot "$inspect/Payload/CPAPSync.app"' scripts/release.sh
+grep -Fq '/usr/bin/codesign -d --entitlements - "$1"' scripts/release.sh
 echo 'Signing orchestration checks passed'

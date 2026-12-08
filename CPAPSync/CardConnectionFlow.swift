@@ -6,7 +6,11 @@ enum CardConnectionStage {
 
 enum CardConnectionError: LocalizedError, Equatable {
     case setupRequired, denied, invalidCredentials, unavailable, permission, foreground, credentialStorage
-    case joinFailed, directoryRedirect(Int), directoryHTTP(Int), invalidDirectory, directoryTimeout
+    case joinFailed, hotspotFailure(HotspotFailure, Int), directoryRedirect(Int), directoryHTTP(Int), invalidDirectory, directoryTimeout
+
+    enum HotspotFailure: Equatable {
+        case pending, systemConfiguration, internalError, other
+    }
 
     var errorDescription: String? {
         switch self {
@@ -20,6 +24,15 @@ enum CardConnectionError: LocalizedError, Equatable {
             return "The card didn’t respond. Check that it’s powered on and nearby, and allow Local Network access in Settings. If iOS shows a sign-in page, try joining manually in Settings → Wi-Fi and choose Without Internet if offered."
         case .joinFailed:
             return "iOS couldn’t configure the card’s Wi-Fi. Make sure the network is visible in Settings → Wi-Fi, or join it there manually."
+        case .hotspotFailure(let kind, let code):
+            let explanation: String
+            switch kind {
+            case .pending: explanation = "iOS already has a Wi-Fi request in progress. Wait for any Join prompt to finish before trying again."
+            case .systemConfiguration: explanation = "iOS reported a problem with its Wi-Fi configuration. You can still try joining the card manually."
+            case .internalError: explanation = "iOS reported an internal error while configuring Wi-Fi. This does not identify a bad password."
+            case .other: explanation = "iOS couldn’t configure the card’s Wi-Fi. Try joining it manually in Settings → Wi-Fi."
+            }
+            return "\(explanation) (iOS Wi-Fi code \(code))"
         case .directoryRedirect(let code):
             return "The local address returned an HTTP \(code) redirect, not a card directory. The redirect was not followed. Check that iOS is on the ez Share Wi-Fi and choose Without Internet if offered."
         case .directoryTimeout:

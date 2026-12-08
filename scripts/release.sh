@@ -13,6 +13,20 @@ done
 tmp="$(mktemp -d)"
 keychain="$tmp/signing.keychain-db"
 profile_path=""
+verify_hotspot_entitlement() {
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.networking.HotspotConfiguration' "$1" 2>/dev/null)" == 'true' ]] || {
+    echo "Missing Hotspot Configuration entitlement ($2)." >&2
+    return 1
+  }
+  echo "Verified Hotspot Configuration entitlement ($2)."
+}
+verify_signed_hotspot() {
+  /usr/bin/codesign -d --entitlements - "$1" > "$tmp/signed-entitlements.plist" 2>/dev/null || {
+    echo "Could not inspect the signed app entitlements." >&2
+    return 1
+  }
+  verify_hotspot_entitlement "$tmp/signed-entitlements.plist" "code signature"
+}
 cleanup() {
   if [[ -f "$keychain" ]]; then security delete-keychain "$keychain" >/dev/null 2>&1 || true; fi
   if [[ -n "$profile_path" ]]; then rm -f "$profile_path"; fi
@@ -28,6 +42,7 @@ else
   echo "Missing App Store Connect API private key" >&2; exit 1
 fi
 openssl pkey -in "$key" -noout >/dev/null
+verify_hotspot_entitlement CPAPSync/Generated.entitlements "generated project"
 auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
 archive=(xcodebuild -project CPAPSync.xcodeproj -scheme CPAPSync -configuration Release -destination 'generic/platform=iOS' -archivePath build/CPAPSync.xcarchive DEVELOPMENT_TEAM="$TEAM_ID" MARKETING_VERSION="$APP_VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER")
 mode="${SIGNING_MODE:-automatic}"
@@ -67,6 +82,7 @@ case "$mode" in
   profile_path="$profile_dir/$uuid.mobileprovision"
   cp "$tmp/profile.mobileprovision" "$profile_path"
   "${archive[@]}" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Distribution" PROVISIONING_PROFILE_SPECIFIER="$profile_name" archive
+  verify_signed_hotspot build/CPAPSync.xcarchive/Products/Applications/CPAPSync.app
   ;;
  *) echo "Unknown signing mode" >&2; exit 1 ;;
 esac
@@ -93,10 +109,13 @@ ipa="$(find build/export -maxdepth 2 -name '*.ipa' -print -quit 2>/dev/null || t
 if [[ -n "$ipa" ]]; then
   inspect="$tmp/ipa"
   mkdir -p "$inspect"
-  unzip -qq "$ipa" 'Payload/CPAPSync.app/embedded.mobileprovision' -d "$inspect"
+  unzip -qq "$ipa" 'Payload/CPAPSync.app/*' -d "$inspect"
+  verify_signed_hotspot "$inspect/Payload/CPAPSync.app"
   security cms -D -i "$inspect/Payload/CPAPSync.app/embedded.mobileprovision" > "$tmp/export-profile.plist"
   get_task_allow="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$tmp/export-profile.plist" 2>/dev/null || true)"
   [[ "$get_task_allow" != "true" ]] || { echo "Refusing development-signed distribution profile" >&2; exit 1; }
   echo "Export contains an embedded distribution provisioning profile."
+elif [[ "$mode" == "automatic" ]]; then
+  echo "Upload export retained no IPA; final code-signing entitlement was not inspectable."
 fi
 echo "Upload command succeeded. Verify App Store Connect processing and internal TestFlight separately."
