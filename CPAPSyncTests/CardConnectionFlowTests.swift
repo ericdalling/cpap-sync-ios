@@ -1,4 +1,5 @@
 import XCTest
+import NetworkExtension
 @testable import CPAPSync
 
 final class CardConnectionFlowTests: XCTestCase {
@@ -177,6 +178,36 @@ final class CardConnectionFlowTests: XCTestCase {
             XCTFail("Expected directory timeout")
         } catch {
             XCTAssertEqual(error as? CardConnectionError, .directoryTimeout)
+        }
+    }
+
+    @MainActor
+    func testKnownIOSFailuresPreserveSafeCodeNotSystemErrorDetails() {
+        let cases: [(NEHotspotConfigurationError, CardConnectionError.HotspotFailure)] =
+            [(.internal, .internalError), (.pending, .pending), (.systemConfiguration, .systemConfiguration)]
+        for (code, category) in cases {
+            let error = NSError(domain: NEHotspotConfigurationErrorDomain, code: code.rawValue,
+                                userInfo: [NSLocalizedDescriptionKey: "PRIVATE FIXTURE"])
+            XCTAssertThrowsError(try CardWiFi.classifyJoinFailure(error)) { failure in
+                XCTAssertEqual(failure as? CardConnectionError, .hotspotFailure(category, code.rawValue))
+                XCTAssertTrue(failure.localizedDescription.contains("iOS Wi-Fi code \(code.rawValue)"))
+                XCTAssertFalse(failure.localizedDescription.contains("PRIVATE FIXTURE"))
+            }
+        }
+    }
+
+    @MainActor
+    func testUnknownIOSCodeIsShareableButForeignErrorDetailsAreNot() {
+        for (domain, expected) in [
+            (NEHotspotConfigurationErrorDomain, CardConnectionError.hotspotFailure(.other, 999)),
+            ("synthetic.foreign", CardConnectionError.joinFailed)
+        ] {
+            let error = NSError(domain: domain, code: 999, userInfo: [NSLocalizedDescriptionKey: "PRIVATE FIXTURE"])
+            XCTAssertThrowsError(try CardWiFi.classifyJoinFailure(error)) { failure in
+                XCTAssertEqual(failure as? CardConnectionError, expected)
+                XCTAssertFalse(failure.localizedDescription.contains("PRIVATE FIXTURE"))
+                XCTAssertFalse(failure.localizedDescription.contains("synthetic.foreign"))
+            }
         }
     }
 

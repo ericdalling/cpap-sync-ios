@@ -69,21 +69,28 @@ enum CardWiFi {
             return .temporary
         } catch {
             try Task.checkCancellation()
-            let failure = error as NSError
-            guard failure.domain == NEHotspotConfigurationErrorDomain,
-                  let code = NEHotspotConfigurationError(rawValue: failure.code) else {
-                throw CardConnectionError.joinFailed
-            }
-            switch code {
-            case .alreadyAssociated: return .alreadyAssociated
-            case .userDenied: throw CardConnectionError.denied
-            case .invalidSSID, .invalidWPAPassphrase: throw CardConnectionError.invalidCredentials
-            case .applicationIsNotInForeground: throw CardConnectionError.foreground
-            case .systemDenied, .userUnauthorized: throw CardConnectionError.permission
-            default: throw CardConnectionError.joinFailed
-            }
+            return try classifyJoinFailure(error as NSError)
         }
         #endif
+    }
+
+    /// Diagnostic codes come from the known iOS domain only. Do not display
+    /// localizedDescription, userInfo, or an arbitrary error domain.
+    static func classifyJoinFailure(_ failure: NSError) throws -> CardConnectionFlow.JoinResult {
+        guard failure.domain == NEHotspotConfigurationErrorDomain else {
+            throw CardConnectionError.joinFailed
+        }
+        switch NEHotspotConfigurationError(rawValue: failure.code) {
+        case .alreadyAssociated: return .alreadyAssociated
+        case .userDenied: throw CardConnectionError.denied
+        case .invalidSSID, .invalidWPAPassphrase: throw CardConnectionError.invalidCredentials
+        case .applicationIsNotInForeground: throw CardConnectionError.foreground
+        case .systemDenied, .userUnauthorized: throw CardConnectionError.permission
+        case .pending: throw CardConnectionError.hotspotFailure(.pending, failure.code)
+        case .systemConfiguration: throw CardConnectionError.hotspotFailure(.systemConfiguration, failure.code)
+        case .internal: throw CardConnectionError.hotspotFailure(.internalError, failure.code)
+        default: throw CardConnectionError.hotspotFailure(.other, failure.code)
+        }
     }
 
     private static func reachable() async throws -> CardConnectionFlow.ProbeResult {
