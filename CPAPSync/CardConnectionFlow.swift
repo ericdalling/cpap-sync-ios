@@ -6,6 +6,7 @@ enum CardConnectionStage {
 
 enum CardConnectionError: LocalizedError, Equatable {
     case setupRequired, denied, invalidCredentials, unavailable, permission, foreground, credentialStorage
+    case joinFailed, directoryRedirect, directoryHTTP(Int), invalidDirectory
 
     var errorDescription: String? {
         switch self {
@@ -17,6 +18,14 @@ enum CardConnectionError: LocalizedError, Equatable {
             return "Couldn’t join the card. Check the Wi-Fi name and password in Card Wi-Fi Settings, or try joining it manually."
         case .unavailable:
             return "The card didn’t respond. Check that it’s powered on and nearby, and allow Local Network access in Settings. If iOS shows a sign-in page, try joining manually in Settings → Wi-Fi and choose Without Internet if offered."
+        case .joinFailed:
+            return "iOS couldn’t configure the card’s Wi-Fi. Make sure the network is visible in Settings → Wi-Fi, or join it there manually."
+        case .directoryRedirect:
+            return "The local address responded with a redirect instead of a file list. Check that iOS is on the ez Share Wi-Fi. If prompted, choose Without Internet, then try Test connection."
+        case .directoryHTTP(let code):
+            return "The local directory returned HTTP \(code). Check that iOS is on the ez Share Wi-Fi and try Test connection."
+        case .invalidDirectory:
+            return "The local address didn’t return a valid card file list. Check that iOS is on the ez Share Wi-Fi and try Test connection."
         case .permission:
             return "Allow Local Network access for CPAP Sync in Settings. You can also join the card manually in Settings → Wi-Fi."
         case .foreground:
@@ -44,7 +53,21 @@ struct CardWiFiCredentials: Codable, Equatable {
 struct CardConnectionFlow {
     enum JoinResult { case temporary, alreadyAssociated }
 
-    var probe: () async throws -> Bool
+    enum ProbeResult: Equatable, Sendable {
+        case ready, unreachable, http(Int), invalidDirectory
+
+        var diagnostic: CardConnectionError? {
+            switch self {
+            case .ready, .unreachable: return nil
+            case .http(let status) where [301, 302, 303, 307, 308].contains(status):
+                return .directoryRedirect
+            case .http(let status): return .directoryHTTP(status)
+            case .invalidDirectory: return .invalidDirectory
+            }
+        }
+    }
+
+    var probe: () async throws -> ProbeResult
     var credentials: () throws -> CardWiFiCredentials?
     var join: (CardWiFiCredentials) async throws -> JoinResult
     var leave: (String) -> Void
@@ -56,7 +79,7 @@ struct CardConnectionFlow {
         stage(.checking)
         let alreadyReachable = try await probe()
         try Task.checkCancellation()
-        if alreadyReachable {
+        if alreadyReachable == .ready {
             try await transfer()
             return
         }
@@ -69,16 +92,18 @@ struct CardConnectionFlow {
         try Task.checkCancellation()
 
         stage(.waitingForCard)
+        var lastDirectoryError: CardConnectionError?
         for attempt in 0..<attempts {
             let reachable = try await probe()
             try Task.checkCancellation()
-            if reachable {
+            if reachable == .ready {
                 try await transfer()
                 return
             }
+            if let diagnostic = reachable.diagnostic { lastDirectoryError = diagnostic }
             if attempt + 1 < attempts { try await wait() }
             try Task.checkCancellation()
         }
-        throw CardConnectionError.unavailable
+        throw lastDirectoryError ?? CardConnectionError.unavailable
     }
 }

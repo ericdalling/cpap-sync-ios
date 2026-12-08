@@ -72,7 +72,7 @@ enum CardWiFi {
             let failure = error as NSError
             guard failure.domain == NEHotspotConfigurationErrorDomain,
                   let code = NEHotspotConfigurationError(rawValue: failure.code) else {
-                throw CardConnectionError.unavailable
+                throw CardConnectionError.joinFailed
             }
             switch code {
             case .alreadyAssociated: return .alreadyAssociated
@@ -80,37 +80,44 @@ enum CardWiFi {
             case .invalidSSID, .invalidWPAPassphrase: throw CardConnectionError.invalidCredentials
             case .applicationIsNotInForeground: throw CardConnectionError.foreground
             case .systemDenied, .userUnauthorized: throw CardConnectionError.permission
-            default: throw CardConnectionError.unavailable
+            default: throw CardConnectionError.joinFailed
             }
         }
         #endif
     }
 
-    private static func reachable() async throws -> Bool {
+    private static func reachable() async throws -> CardConnectionFlow.ProbeResult {
         let transport = LocalCardTransport(maxConnections: 1)
         do {
-            return try await withThrowingTaskGroup(of: Bool.self) { group in
+            return try await withThrowingTaskGroup(of: CardConnectionFlow.ProbeResult.self) { group in
                 group.addTask {
                     let root = CardAddress.root
                     let data = try await transport.get(root)
                     guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-                        return false
+                        return .invalidDirectory
                     }
-                    _ = try DirectoryParser.parse(html, relativeTo: root)
-                    return true
+                    do {
+                        _ = try DirectoryParser.parse(html, relativeTo: root)
+                        return .ready
+                    } catch {
+                        return .invalidDirectory
+                    }
                 }
                 group.addTask {
                     try await Task.sleep(for: .seconds(2))
-                    return false
+                    return .unreachable
                 }
                 defer { group.cancelAll() }
-                return try await group.next() ?? false
+                return try await group.next() ?? .unreachable
             }
+        } catch CardError.httpStatus(let status) {
+            try Task.checkCancellation()
+            return .http(status)
         } catch {
             try Task.checkCancellation()
             // iOS may surface disabled Local Network access as a generic unreachable
             // network error, so the fallback also calls out checking that permission.
-            return false
+            return .unreachable
         }
     }
 }

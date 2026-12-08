@@ -9,7 +9,7 @@ final class CardConnectionFlowTests: XCTestCase {
     func testReachableEndpointSkipsCredentialsAndJoin() async throws {
         var transfers = 0
         var stages: [CardConnectionStage] = []
-        let flow = CardConnectionFlow(probe: { true }, credentials: { throw Unexpected.called },
+        let flow = CardConnectionFlow(probe: { .ready }, credentials: { throw Unexpected.called },
                                       join: { _ in throw Unexpected.called },
                                       leave: { _ in XCTFail("Must not disconnect an existing network") },
                                       wait: { throw Unexpected.called })
@@ -26,7 +26,7 @@ final class CardConnectionFlowTests: XCTestCase {
         let flow = CardConnectionFlow(probe: {
             probes += 1
             events.append("probe")
-            return probes == 3
+            return probes == 3 ? .ready : .unreachable
         }, credentials: { self.testCredentials }, join: {
             XCTAssertEqual($0, self.testCredentials)
             events.append("join")
@@ -43,7 +43,7 @@ final class CardConnectionFlowTests: XCTestCase {
     func testAlreadyAssociatedIsNotRemoved() async throws {
         var probes = 0
         var transferred = false
-        let flow = CardConnectionFlow(probe: { probes += 1; return probes == 2 },
+        let flow = CardConnectionFlow(probe: { probes += 1; return probes == 2 ? .ready : .unreachable },
                                       credentials: { self.testCredentials },
                                       join: { _ in .alreadyAssociated },
                                       leave: { _ in XCTFail("Must not remove a manually configured network") },
@@ -54,7 +54,7 @@ final class CardConnectionFlowTests: XCTestCase {
 
     @MainActor
     func testDeniedJoinNeverTransfersOrLeaves() async {
-        let flow = CardConnectionFlow(probe: { false }, credentials: { self.testCredentials },
+        let flow = CardConnectionFlow(probe: { .unreachable }, credentials: { self.testCredentials },
                                       join: { _ in throw CardConnectionError.denied },
                                       leave: { _ in XCTFail("No network was configured") },
                                       wait: { throw Unexpected.called })
@@ -68,7 +68,7 @@ final class CardConnectionFlowTests: XCTestCase {
 
     @MainActor
     func testMissingCredentialsNeedsSetupOnlyAfterProbeFails() async {
-        let flow = CardConnectionFlow(probe: { false }, credentials: { nil },
+        let flow = CardConnectionFlow(probe: { .unreachable }, credentials: { nil },
                                       join: { _ in throw Unexpected.called },
                                       leave: { _ in XCTFail("No network was configured") },
                                       wait: { throw Unexpected.called })
@@ -85,7 +85,7 @@ final class CardConnectionFlowTests: XCTestCase {
         var probes = 0
         var waits = 0
         var left: [String] = []
-        let flow = CardConnectionFlow(probe: { probes += 1; return false },
+        let flow = CardConnectionFlow(probe: { probes += 1; return .unreachable },
                                       credentials: { self.testCredentials }, join: { _ in .temporary },
                                       leave: { left.append($0) }, wait: { waits += 1 }, attempts: 3)
         do {
@@ -102,7 +102,7 @@ final class CardConnectionFlowTests: XCTestCase {
     @MainActor
     func testCancellationDuringJoinReleasesOwnedConfigurationWithoutTransfer() async {
         var left: [String] = []
-        let flow = CardConnectionFlow(probe: { false }, credentials: { self.testCredentials }, join: { _ in
+        let flow = CardConnectionFlow(probe: { .unreachable }, credentials: { self.testCredentials }, join: { _ in
             withUnsafeCurrentTask { $0?.cancel() }
             return .temporary
         }, leave: { left.append($0) }, wait: { throw Unexpected.called })
@@ -115,6 +115,29 @@ final class CardConnectionFlowTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError)
         }
+        XCTAssertEqual(left, [testCredentials.ssid])
+    }
+
+    @MainActor
+    func testRedirectIsNotReadinessAndSurvivesLaterTimeout() async {
+        var probes = 0
+        var joined = false
+        var left: [String] = []
+        let flow = CardConnectionFlow(probe: {
+            probes += 1
+            return probes < 3 ? .http(303) : .unreachable
+        }, credentials: { self.testCredentials }, join: { _ in
+            joined = true
+            return .temporary
+        }, leave: { left.append($0) }, wait: {}, attempts: 2)
+        do {
+            try await flow.run(stage: { _ in }, transfer: { XCTFail("A redirect is not a card directory") })
+            XCTFail("Expected redirect diagnosis")
+        } catch {
+            XCTAssertEqual(error as? CardConnectionError, .directoryRedirect)
+        }
+        XCTAssertTrue(joined)
+        XCTAssertEqual(probes, 3)
         XCTAssertEqual(left, [testCredentials.ssid])
     }
 
