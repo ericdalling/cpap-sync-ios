@@ -2,6 +2,12 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+destination=upload
+case "$#:${1:-}" in
+  0:) ;;
+  1:--verify-signed-export) destination=export ;;
+  *) echo "Unknown release arguments" >&2; exit 1 ;;
+esac
 for name in ASC_KEY_ID ASC_ISSUER_ID TEAM_ID BUILD_NUMBER APP_VERSION; do
   if [[ -z "${!name:-}" ]]; then echo "Missing required configuration: $name" >&2; exit 1; fi
 done
@@ -90,10 +96,10 @@ app_plist="build/CPAPSync.xcarchive/Products/Applications/CPAPSync.app/Info.plis
 [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app_plist")" == "$APP_VERSION" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app_plist")" == "$BUILD_NUMBER" ]]
 echo "Verified signed archive version $APP_VERSION build $BUILD_NUMBER"
-python3 - "$tmp/export.plist" "$TEAM_ID" "$mode" "$profile_name" <<'PY'
+python3 - "$tmp/export.plist" "$TEAM_ID" "$mode" "$profile_name" "$destination" <<'PY'
 import plistlib, sys
-path, team, mode, profile = sys.argv[1:]
-options = {"method": "app-store-connect", "destination": "upload", "teamID": team,
+path, team, mode, profile, destination = sys.argv[1:]
+options = {"method": "app-store-connect", "destination": destination, "teamID": team,
            "signingStyle": mode, "manageAppVersionAndBuildNumber": False}
 if mode == "manual":
     options.update(signingCertificate="Apple Distribution",
@@ -101,11 +107,14 @@ if mode == "manual":
 with open(path, "wb") as f:
     plistlib.dump(options, f)
 PY
-# Xcode performs the upload; the API key remains in the temporary directory.
-xcodebuild -exportArchive -archivePath build/CPAPSync.xcarchive -exportPath build/export -exportOptionsPlist "$tmp/export.plist" "${auth[@]}"
+# A verification-only run keeps the signed IPA inside the disposable directory.
+# Ordinary runs continue to use Xcode's standard direct upload.
+export_path=build/export
+if [[ "$destination" == "export" ]]; then export_path="$tmp/export"; fi
+xcodebuild -exportArchive -archivePath build/CPAPSync.xcarchive -exportPath "$export_path" -exportOptionsPlist "$tmp/export.plist" "${auth[@]}"
 # Destination=upload may not retain an IPA locally, but if it does, inspect its
 # distribution provisioning signature without ever dumping sensitive contents.
-ipa="$(find build/export -maxdepth 2 -name '*.ipa' -print -quit 2>/dev/null || true)"
+ipa="$(find "$export_path" -maxdepth 2 -name '*.ipa' -print -quit 2>/dev/null || true)"
 if [[ -n "$ipa" ]]; then
   inspect="$tmp/ipa"
   mkdir -p "$inspect"
@@ -115,7 +124,14 @@ if [[ -n "$ipa" ]]; then
   get_task_allow="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$tmp/export-profile.plist" 2>/dev/null || true)"
   [[ "$get_task_allow" != "true" ]] || { echo "Refusing development-signed distribution profile" >&2; exit 1; }
   echo "Export contains an embedded distribution provisioning profile."
+elif [[ "$destination" == "export" ]]; then
+  echo "Verification failed: no signed IPA was exported." >&2
+  exit 1
 elif [[ "$mode" == "automatic" ]]; then
   echo "Upload export retained no IPA; final code-signing entitlement was not inspectable."
 fi
-echo "Upload command succeeded. Verify App Store Connect processing and internal TestFlight separately."
+if [[ "$destination" == "export" ]]; then
+  echo "Distribution-signed Wi-Fi entitlement verified; no build was uploaded."
+else
+  echo "Upload command succeeded. Verify App Store Connect processing and internal TestFlight separately."
+fi

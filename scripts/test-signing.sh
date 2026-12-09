@@ -10,4 +10,8 @@ grep -Fq 'xcodebuild -exportArchive' scripts/release.sh
 grep -Fq 'verify_hotspot_entitlement CPAPSync/Generated.entitlements' scripts/release.sh
 grep -Fq 'verify_signed_hotspot "$inspect/Payload/CPAPSync.app"' scripts/release.sh
 grep -Fq '/usr/bin/codesign -d --entitlements - "$1"' scripts/release.sh
+grep -Fq '1:--verify-signed-export) destination=export' scripts/release.sh
+grep -Fq '"destination": destination' scripts/release.sh
+grep -Fq 'CPAP-Release: verify-signed-export' .github/workflows/testflight.yml
+grep -Fq 'true) bash scripts/release.sh --verify-signed-export' .github/workflows/testflight.yml
 echo 'Signing orchestration checks passed'
