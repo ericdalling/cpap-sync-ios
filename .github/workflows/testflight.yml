@@ -24,6 +24,8 @@ jobs:
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: xcode-27
     timeout-minutes: 35
+    outputs:
+      verify_signed_export: ${{ steps.delivery.outputs.verify_signed_export }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -36,6 +38,24 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           git merge-base --is-ancestor HEAD origin/main
+      - name: Select delivery mode
+        id: delivery
+        env:
+          TRUSTED_EVENT: ${{ github.event_name }}
+        run: |
+          result=false
+          if [[ "$TRUSTED_EVENT" == workflow_run ]] && grep -Fxq 'CPAP-Release: verify-signed-export' <<<"$(git log -1 --format=%B)"; then
+            # Only a signed-export maintenance commit can skip upload.
+            changed_paths="$(git diff --name-only HEAD^ HEAD)"
+            while IFS= read -r path; do
+              case "$path" in
+                .github/workflows/testflight.yml|scripts/release.sh|scripts/test-signing.sh|docs/testflight.md) ;;
+                *) echo "Signed-export-only mode cannot skip upload for application changes." >&2; exit 1 ;;
+              esac
+            done <<<"$changed_paths"
+            result=true
+          fi
+          echo "verify_signed_export=$result" >> "$GITHUB_OUTPUT"
       - name: Verify Xcode and iOS SDK
         run: |
           xcodebuild -version
@@ -80,8 +100,9 @@ jobs:
         run: bash scripts/validate-release-tag.sh "$GITHUB_REF_NAME" "$APP_VERSION" "$(git rev-parse HEAD)"
       - name: Bootstrap
         run: bash scripts/bootstrap.sh
-      - name: Archive, sign and upload
+      - name: Archive, sign and deliver
         env:
+          VERIFY_SIGNED_EXPORT: ${{ needs.verify.outputs.verify_signed_export }}
           SIGNING_MODE: ${{ vars.IOS_SIGNING_MODE || 'automatic' }}
           P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
@@ -91,4 +112,9 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-        run: bash scripts/release.sh
+        run: |
+          case "$VERIFY_SIGNED_EXPORT" in
+            true) bash scripts/release.sh --verify-signed-export ;;
+            false) bash scripts/release.sh ;;
+            *) echo "Missing trusted release mode" >&2; exit 1 ;;
+          esac
