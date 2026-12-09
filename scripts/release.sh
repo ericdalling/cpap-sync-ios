@@ -123,11 +123,18 @@ if [[ -n "$ipa" ]]; then
   inspect="$tmp/ipa"
   mkdir -p "$inspect"
   unzip -qq "$ipa" 'Payload/CPAPSync.app/*' -d "$inspect"
-  verify_signed_hotspot "$inspect/Payload/CPAPSync.app"
   security cms -D -i "$inspect/Payload/CPAPSync.app/embedded.mobileprovision" > "$tmp/export-profile.plist"
   get_task_allow="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$tmp/export-profile.plist" 2>/dev/null || true)"
   [[ "$get_task_allow" != "true" ]] || { echo "Refusing development-signed distribution profile" >&2; exit 1; }
   echo "Export contains an embedded distribution provisioning profile."
+  if [[ "$destination" == "export" ]]; then
+    if [[ "$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.networking.HotspotConfiguration' "$tmp/export-profile.plist" 2>/dev/null || true)" == 'true' ]]; then
+      echo "Exported distribution profile authorizes Hotspot Configuration."
+    else
+      echo "Exported distribution profile does not list Hotspot Configuration as enabled."
+    fi
+  fi
+  verify_signed_hotspot "$inspect/Payload/CPAPSync.app"
 elif [[ "$destination" == "export" ]]; then
   echo "Verification failed: no signed IPA was exported." >&2
   exit 1
