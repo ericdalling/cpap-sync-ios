@@ -27,10 +27,14 @@ verify_hotspot_entitlement() {
   echo "Verified Hotspot Configuration entitlement ($2)."
 }
 verify_signed_hotspot() {
-  /usr/bin/codesign -d --entitlements - "$1" > "$tmp/signed-entitlements.plist" 2>/dev/null || {
+  /usr/bin/codesign -d --entitlements - --xml "$1" > "$tmp/signed-entitlements.plist" 2>/dev/null || {
     echo "Could not inspect the signed app entitlements." >&2
     return 1
   }
+  if ! /usr/bin/plutil -lint "$tmp/signed-entitlements.plist" >/dev/null 2>&1; then
+    echo "Code signature entitlement output was not a readable plist; Wi-Fi permission is unverified." >&2
+    return 1
+  fi
   verify_hotspot_entitlement "$tmp/signed-entitlements.plist" "code signature"
 }
 cleanup() {

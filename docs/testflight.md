@@ -37,3 +37,5 @@ TestFlight automatic run [#45495716156](https://github.com/ericdalling/cpap-sync
 ### Verify a distribution signature without uploading
 
 A trusted main maintenance commit limited to the TestFlight workflow, release/signing scripts or this document may include the exact commit-message line `CPAP-Release: verify-signed-export`. After its normal main CI passes, the release workflow uses the existing signing environment and exports to a temporary directory, checks the app signature and Hotspot Configuration entitlement, and deletes the temporary IPA. It does not upload a build or publish a runner artifact. An absent IPA or missing entitlement fails verification. Manual and tag runs, and normal main merges without the line, retain the usual upload path.
+
+The signature check requests XML explicitly from `codesign` and validates that it is a plist before looking up the entitlement. A formatting/inspection error does not establish a missing entitlement. See [Apple TN3125](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles).
