@@ -59,17 +59,16 @@ mode="${SIGNING_MODE:-automatic}"
 profile_name=""
 case "$mode" in
  automatic)
-  # An archive normally requests an iOS development profile. New Apple teams
-  # without registered devices cannot satisfy that, and overriding the code
-  # signing identity with Apple Distribution conflicts with automatic signing.
-  # Build the archive unsigned; exportArchive with signingStyle=automatic and
-  # method=app-store-connect selects Apple's distribution signing instead.
-  # Keep API-key auth on export only, where cloud provisioning happens.
-  "${archive[@]}" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO archive
-  # Fail if archive unexpectedly carries a development signature.
-  [[ ! -d build/CPAPSync.xcarchive/Products/Applications/CPAPSync.app/_CodeSignature ]] || {
-    echo "Expected unsigned archive before distribution export" >&2; exit 1;
+  # An unsigned archive loses the target's entitlements at distribution export.
+  # Let Xcode carry them in a local ad-hoc signature without a development
+  # profile. This intermediate archive is never uploaded; exportArchive still
+  # obtains Apple's distribution signature using the API key.
+  "${archive[@]}" CODE_SIGN_IDENTITY=- AD_HOC_CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Automatic archive
+  archive_app=build/CPAPSync.xcarchive/Products/Applications/CPAPSync.app
+  [[ ! -e "$archive_app/embedded.mobileprovision" ]] || {
+    echo "Unexpected provisioning profile in local ad-hoc archive." >&2; exit 1;
   }
+  verify_signed_hotspot "$archive_app"
   ;;
  manual)
   for name in P12_BASE64 P12_PASSWORD PROFILE_BASE64; do
