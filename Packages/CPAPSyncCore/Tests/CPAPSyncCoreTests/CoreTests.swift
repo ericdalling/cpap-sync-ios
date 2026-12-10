@@ -224,3 +224,62 @@ extension CoreTests {
         XCTAssertNil(try DirectoryParser.parse(malformed, relativeTo: CardAddress.root)[0].stamp)
     }
 }
+
+private actor MeasuredRetryFixture: MeasuringCardTransport {
+    private var attempts = 0
+
+    func get(_ url: URL) async throws -> Data {
+        throw CardError.badResponse
+    }
+
+    func get(_ url: URL, measurement: CardHTTPMeasurementSlot) async throws -> Data {
+        attempts += 1
+        switch attempts {
+        case 1:
+            measurement.set(.init(firstByte: nil, body: nil, reused: false,
+                                  requestStarted: true, responseStarted: false))
+            throw URLError(.timedOut)
+        case 2:
+            measurement.set(.init(firstByte: 0.125, body: nil, reused: true,
+                                  requestStarted: true, responseStarted: true))
+            throw URLError(.timedOut)
+        default:
+            measurement.set(.init(firstByte: 0.250, body: 0.500, reused: false,
+                                  requestStarted: true, responseStarted: true))
+            return Data([1, 2, 3])
+        }
+    }
+}
+
+extension CoreTests {
+    func testDownloadReportSeparatesTimeoutPhasesAndDoesNotExposeURLs() async throws {
+        let client = EZShareClient(transport: MeasuredRetryFixture())
+        let entry = CardEntry(name: "synthetic-private-marker.edf",
+                              url: URL(string: "http://192.168.4.1/download?file=synthetic-private-marker.edf")!,
+                              isDirectory: false)
+        let downloaded = try await client.download(entry)
+        XCTAssertEqual(downloaded, Data([1, 2, 3]))
+        let summary = await client.diagnostics.summary()
+        XCTAssertTrue(summary.contains("HTTP attempts: 3, failed: 2, timeouts: 2, retries: 2"))
+        XCTAssertTrue(summary.contains("TTFB (request start to first byte): P95 0.250s (2 samples)"))
+        XCTAssertTrue(summary.contains("Response transfer (completed): P95 0.500s (1 samples)"))
+        XCTAssertTrue(summary.contains("Connection reuse: 1/3 observed requests"))
+        XCTAssertTrue(summary.contains("Timeout phases: 1 awaiting response, 1 after response began, 0 unknown"))
+        XCTAssertFalse(summary.contains("synthetic-private-marker"))
+        XCTAssertFalse(summary.contains("192.168.4.1"))
+        await client.diagnostics.reset()
+        let reset = await client.diagnostics.summary()
+        XCTAssertTrue(reset.contains("TTFB (request start to first byte): unavailable"))
+        XCTAssertTrue(reset.contains("Connection reuse: unavailable"))
+        XCTAssertTrue(reset.contains("Timeout phases: 0 awaiting response, 0 after response began, 0 unknown"))
+    }
+
+    func testMissingMetricsLeaveTimeoutPhaseUnknown() async {
+        let diagnostics = NetworkDiagnostics()
+        await diagnostics.record(seconds: 30, bytes: 0, failed: true, timeout: true)
+        let summary = await diagnostics.summary()
+        XCTAssertTrue(summary.contains("TTFB (request start to first byte): unavailable"))
+        XCTAssertTrue(summary.contains("Response transfer (completed): unavailable"))
+        XCTAssertTrue(summary.contains("Timeout phases: 0 awaiting response, 0 after response began, 1 unknown"))
+    }
+}
