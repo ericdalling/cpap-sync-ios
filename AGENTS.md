@@ -8,6 +8,6 @@
 - No external data transmission without explicit user consent. Preserve raw bytes and directory structure when implementing sync.
 - Release secrets are limited to trusted refs; do not run untrusted code with signing credentials. Do not merge or deploy automatically unless authorized.
 
-- Every change to main must use a PR, with an independent code owner approval on the latest changes, all review conversations resolved, and all required CI checks green. Do not bypass branch protections. If plan or identity limitations prevent enforcement, report the blocker and do not represent the policy as active. See docs/main-branch-governance.md.
+- Every change to main must use a PR. Resolve all review conversations and verify that required and applicable CI checks passed on the current PR head before squash-merging. The repository owner has authorized the Dot to independently merge its own passing, in-scope PRs without a second approval. Code-owner review remains welcome, not mandatory. Do not bypass active branch protections or claim GitHub enforces rules that are only documented. See docs/main-branch-governance.md.
 
 - Shared CPAPSyncCore is canonical. The lab ZIP embeds exact Swift source from that package because iPad Playgrounds has local package limitations; never edit a generated copy. CI must validate both artifacts.

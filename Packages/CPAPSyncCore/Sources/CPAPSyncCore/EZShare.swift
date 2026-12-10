@@ -61,7 +61,60 @@ public struct CardAddress: Sendable {
     }
 }
 
-private final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+// Per-attempt observations contain scalars only; never retain URLs or raw task metrics.
+struct CardHTTPMeasurement: Sendable {
+    let firstByte: Double?
+    let body: Double?
+    let reused: Bool
+    let requestStarted: Bool
+    let responseStarted: Bool
+}
+
+final class CardHTTPMeasurementSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: CardHTTPMeasurement?
+
+    func set(_ measurement: CardHTTPMeasurement) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = measurement
+    }
+
+    func read() -> CardHTTPMeasurement? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+protocol MeasuringCardTransport: CardTransport {
+    func get(_ url: URL, measurement: CardHTTPMeasurementSlot) async throws -> Data
+}
+
+private final class CardTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let measurement: CardHTTPMeasurementSlot?
+    init(measurement: CardHTTPMeasurementSlot? = nil) { self.measurement = measurement }
+
+    #if canImport(Darwin)
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let measurement, metrics.transactionMetrics.count == 1,
+              let transaction = metrics.transactionMetrics.first,
+              transaction.resourceFetchType == .networkLoad else { return }
+        func interval(_ start: Date?, _ end: Date?) -> Double? {
+            guard let start, let end else { return nil }
+            let seconds = end.timeIntervalSince(start)
+            return seconds.isFinite && seconds >= 0 ? seconds : nil
+        }
+        measurement.set(CardHTTPMeasurement(
+            firstByte: interval(transaction.requestStartDate, transaction.responseStartDate),
+            body: interval(transaction.responseStartDate, transaction.responseEndDate),
+            reused: transaction.isReusedConnection,
+            requestStarted: transaction.requestStartDate != nil,
+            responseStarted: transaction.responseStartDate != nil
+        ))
+    }
+    #endif
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
@@ -81,16 +134,26 @@ public final class LocalCardTransport: CardTransport, @unchecked Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpShouldSetCookies = false
         configuration.allowsCellularAccess = false
-        session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
+        session = URLSession(configuration: configuration, delegate: CardTaskDelegate(), delegateQueue: nil)
     }
     deinit { session.invalidateAndCancel() }
     public func get(_ url: URL) async throws -> Data {
+        try await get(url, measurement: CardHTTPMeasurementSlot())
+    }
+
+    func get(_ url: URL, measurement: CardHTTPMeasurementSlot) async throws -> Data {
         guard CardAddress.valid(url) else { throw CardError.invalidLink }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         let (data, response) = try await withThrowingTaskGroup(of: (Data, URLResponse).self) { group in
             let request = request
-            group.addTask { try await self.session.data(for: request) }
+            group.addTask {
+                #if canImport(Darwin)
+                return try await self.session.data(for: request, delegate: CardTaskDelegate(measurement: measurement))
+                #else
+                return try await self.session.data(for: request)
+                #endif
+            }
             group.addTask {
                 try await Task.sleep(nanoseconds: 30_000_000_000)
                 throw URLError(.timedOut)
@@ -107,6 +170,8 @@ public final class LocalCardTransport: CardTransport, @unchecked Sendable {
         return data
     }
 }
+
+extension LocalCardTransport: MeasuringCardTransport {}
 
 public enum DirectoryParser {
     private static func matches(_ pattern: String, in text: String) -> [[String]] {
@@ -192,17 +257,42 @@ public actor NetworkDiagnostics {
     private var timeouts = 0
     private var failures = 0
     private var backoff = 0.0
+    private var firstBytes: [Double] = []
+    private var bodies: [Double] = []
+    private var connections = 0
+    private var reused = 0
+    private var beforeResponseTimeouts = 0
+    private var afterResponseTimeouts = 0
     public init() {}
     public func reset() {
         durations = []; transfers = []; retries = 0; timeouts = 0; failures = 0; backoff = 0
+        firstBytes = []; bodies = []; connections = 0; reused = 0
+        beforeResponseTimeouts = 0; afterResponseTimeouts = 0
     }
     public func record(seconds: Double, bytes: Int, failed: Bool, timeout: Bool = false, download: Bool = true) {
+        recordAttempt(seconds: seconds, bytes: bytes, failed: failed, timeout: timeout,
+                      download: download, measurement: nil)
+    }
+    func recordAttempt(seconds: Double, bytes: Int, failed: Bool, timeout: Bool, download: Bool,
+                       measurement: CardHTTPMeasurement?) {
         durations.append(seconds)
         if failed { failures += 1 }
         if timeout { timeouts += 1 }
         let now = ProcessInfo.processInfo.systemUptime
         transfers.removeAll { now - $0.0 > 300 }
         if download && !failed { transfers.append((now, bytes)) }
+        recordMeasurement(measurement, completed: !failed, timeout: timeout)
+    }
+    private func recordMeasurement(_ measurement: CardHTTPMeasurement?, completed: Bool, timeout: Bool) {
+        guard let measurement else { return }
+        if let firstByte = measurement.firstByte { firstBytes.append(firstByte) }
+        if completed, let body = measurement.body { bodies.append(body) }
+        if measurement.requestStarted {
+            connections += 1
+            if measurement.reused { reused += 1 }
+        }
+        if timeout && measurement.responseStarted { afterResponseTimeouts += 1 }
+        else if timeout && measurement.requestStarted { beforeResponseTimeouts += 1 }
     }
     public func retry(seconds: Double) { retries += 1; backoff += seconds }
     public func summary() -> String {
@@ -213,7 +303,17 @@ public actor NetworkDiagnostics {
         func rate(_ window: Double) -> Double {
             Double(transfers.filter { now - $0.0 <= window }.reduce(0) { $0 + $1.1 }) / window / 1000
         }
-        return String(format: "HTTP attempts: %d, failed: %d, timeouts: %d, retries: %d\nMean: %.3fs, P95: %.3fs, max: %.3fs\nScheduled backoff: %.3fs\nCompleted download bytes/window: %.2f KB/s (60s), %.2f KB/s (300s)\nTTFB / connection reuse: unavailable", sorted.count, failures, timeouts, retries, mean, p95, sorted.last ?? 0, backoff, rate(60), rate(300))
+        func timing(_ label: String, _ samples: [Double]) -> String {
+            guard !samples.isEmpty else { return label + ": unavailable" }
+            let sorted = samples.sorted()
+            let index = max(0, Int(ceil(Double(sorted.count) * 0.95)) - 1)
+            return String(format: "%@: P95 %.3fs (%d samples)", label, sorted[index], sorted.count)
+        }
+        let reuse = connections == 0 ? "Connection reuse: unavailable" : "Connection reuse: \(reused)/\(connections) observed requests"
+        let timeoutPhases = "Timeout phases: \(beforeResponseTimeouts) awaiting response, \(afterResponseTimeouts) after response began, \(timeouts - beforeResponseTimeouts - afterResponseTimeouts) unknown"
+        return String(format: "HTTP attempts: %d, failed: %d, timeouts: %d, retries: %d\nMean: %.3fs, P95: %.3fs, max: %.3fs\nScheduled backoff: %.3fs\nCompleted download bytes/window: %.2f KB/s (60s), %.2f KB/s (300s)", sorted.count, failures, timeouts, retries, mean, p95, sorted.last ?? 0, backoff, rate(60), rate(300))
+            + "\n" + [timing("TTFB (request start to first byte)", firstBytes),
+                        timing("Response transfer (completed)", bodies), reuse, timeoutPhases].joined(separator: "\n")
     }
 }
 
@@ -225,12 +325,23 @@ public struct EZShareClient: Sendable {
         for attempt in 0..<3 {
             try Task.checkCancellation()
             let began = ProcessInfo.processInfo.systemUptime
+            let measurement = CardHTTPMeasurementSlot()
             do {
-                let data = try await transport.get(url)
-                await diagnostics.record(seconds: ProcessInfo.processInfo.systemUptime - began, bytes: data.count, failed: false, download: url.path == "/download")
+                let data: Data
+                if let measurable = transport as? any MeasuringCardTransport {
+                    data = try await measurable.get(url, measurement: measurement)
+                } else {
+                    data = try await transport.get(url)
+                }
+                await diagnostics.recordAttempt(seconds: ProcessInfo.processInfo.systemUptime - began,
+                                                bytes: data.count, failed: false, timeout: false,
+                                                download: url.path == "/download", measurement: measurement.read())
                 return data
             } catch {
-                await diagnostics.record(seconds: ProcessInfo.processInfo.systemUptime - began, bytes: 0, failed: true, timeout: (error as? URLError)?.code == .timedOut)
+                let timeout = (error as? URLError)?.code == .timedOut
+                await diagnostics.recordAttempt(seconds: ProcessInfo.processInfo.systemUptime - began,
+                                                bytes: 0, failed: true, timeout: timeout,
+                                                download: url.path == "/download", measurement: measurement.read())
                 if Task.isCancelled || error is CancellationError { throw CancellationError() }
                 let retryable: Bool
                 if let network = error as? URLError {
