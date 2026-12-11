@@ -124,18 +124,11 @@ struct ContentView: View {
                                 let probe = EZShareClient(transport: LocalCardTransport(maxConnections: width))
                                 await probe.diagnostics.reset()
                                 let start = ProcessInfo.processInfo.systemUptime
-                                var bytes = 0
-                                for offset in stride(from: 0, to: samples.count, by: width) {
-                                    let batch = Array(samples[offset..<min(offset + width, samples.count)])
-                                    bytes += try await withThrowingTaskGroup(of: Int.self) { group in
-                                        for entry in batch { group.addTask { try await probe.download(entry).count } }
-                                        var total = 0
-                                        for try await count in group { total += count }
-                                        return total
-                                    }
-                                }
+                                let pass = try await CardBenchmark.run(samples: samples, concurrentDownloads: width, client: probe)
                                 let seconds = ProcessInfo.processInfo.systemUptime - start
-                                lines.append(String(format: "%d concurrent: %d bytes, %.2fs, %.2f KB/s", width, bytes, seconds, Double(bytes)/max(seconds, 0.001)/1000))
+                                lines.append(String(format: "%d concurrent: %d/%d files, %d failed, %d bytes, %.2fs, %.2f KB/s",
+                                                    width, pass.completed, samples.count, pass.failed, pass.bytes, seconds,
+                                                    Double(pass.bytes) / max(seconds, 0.001) / 1000))
                                 lines.append(await probe.diagnostics.summary())
                                 benchmarkSummary = lines.joined(separator: "\n")
                             }

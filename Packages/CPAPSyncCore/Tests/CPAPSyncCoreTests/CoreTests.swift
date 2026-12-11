@@ -283,3 +283,43 @@ extension CoreTests {
         XCTAssertTrue(summary.contains("Timeout phases: 0 awaiting response, 0 after response began, 1 unknown"))
     }
 }
+
+private actor BenchmarkStallFixture: MeasuringCardTransport {
+    private var attempts: [String: Int] = [:]
+    func get(_ url: URL) async throws -> Data { throw CardError.badResponse }
+
+    func get(_ url: URL, measurement: CardHTTPMeasurementSlot) async throws -> Data {
+        let file = url.query ?? ""
+        attempts[file, default: 0] += 1
+        if file == "file=stall.edf", attempts[file] == 1 {
+            measurement.set(.init(firstByte: 0.125, body: nil, reused: false,
+                                  requestStarted: true, responseStarted: true))
+            throw URLError(.timedOut)
+        }
+        if file == "file=unavailable.edf" { throw CardError.httpStatus(404) }
+        return Data([1, 2])
+    }
+
+    func counts() -> [String: Int] { attempts }
+}
+
+extension CoreTests {
+    func testBenchmarkComparesBothWidthsWithoutDroppingFailuresOrLaterFiles() async throws {
+        let samples = ["unavailable.edf", "stall.edf", "healthy.edf"].map { name in
+            CardEntry(name: name, url: URL(string: "http://192.168.4.1/download?file=\(name)")!, isDirectory: false)
+        }
+        for width in [1, 2] {
+            let transport = BenchmarkStallFixture()
+            let client = EZShareClient(transport: transport)
+            let result = try await CardBenchmark.run(samples: samples, concurrentDownloads: width, client: client)
+            XCTAssertEqual(result.completed, 2)
+            XCTAssertEqual(result.failed, 1)
+            XCTAssertEqual(result.bytes, 4)
+            let calls = await transport.counts()
+            XCTAssertEqual(calls, ["file=unavailable.edf": 1, "file=stall.edf": 2, "file=healthy.edf": 1])
+            let summary = await client.diagnostics.summary()
+            XCTAssertTrue(summary.contains("0 awaiting response, 1 after response began, 0 unknown"))
+            XCTAssertFalse(summary.contains("stall.edf"))
+        }
+    }
+}
