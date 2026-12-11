@@ -17,7 +17,7 @@ enum CardConnectionError: LocalizedError, Equatable {
         case .setupRequired:
             return "Enter the ez Share network name and password, or join it manually in Settings → Wi-Fi."
         case .denied:
-            return "Wi-Fi join wasn’t approved. Try Start Sync again or join your card in Settings → Wi-Fi."
+            return "Wi-Fi join wasn’t approved. Try again or join your card in Settings → Wi-Fi."
         case .invalidCredentials:
             return "Couldn’t join the card. Check the Wi-Fi name and password in Card Wi-Fi Settings, or try joining it manually."
         case .unavailable:

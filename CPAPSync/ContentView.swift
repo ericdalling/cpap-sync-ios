@@ -4,13 +4,16 @@ import UniformTypeIdentifiers
 import CPAPSyncCore
 
 struct ContentView: View {
+    private enum CardAction: Equatable { case sync, list, benchmark }
+
     @State private var status = "Tap Start Sync to check the card and join its Wi-Fi if needed."
     @State private var showWiFiSettings = false
-    @State private var setupForSync = false
+    @State private var actionNeedingSetup: CardAction?
     @State private var restartAfterSetup = false
     @State private var entries: [CardEntry] = []
     @State private var report = SyncReport()
     @State private var operation: Task<Void, Never>?
+    @State private var activeCardAction: CardAction?
     @State private var pickingExport = false
     @State private var resetConfirmation = false
     @AppStorage("syncDestinationBookmark") private var destinationBookmark: Data?
@@ -18,6 +21,7 @@ struct ContentView: View {
     @State private var pickerStartsSync = false
     @State private var networkSummary = "No measurements yet"
     @State private var benchmarkSummary = "Not run"
+    @State private var benchmarkStatus: String?
     @State private var syncStarted: Double?
     @State private var syncClock: Double = 0
 
@@ -37,17 +41,14 @@ struct ContentView: View {
                     Text("Keep this app open during sync. If automatic join doesn’t work, join the card in Settings → Wi-Fi and allow Local Network access.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Card Wi-Fi Settings") {
-                        setupForSync = false
+                        actionNeedingSetup = nil
                         showWiFiSettings = true
                     }
                     .disabled(operation != nil)
                     Text(status)
                         .accessibilityIdentifier("syncStatus")
                     Button("Test connection / list root") {
-                        start {
-                            entries = try await client.list()
-                            status = "Connected. Found \(entries.count) root entries."
-                        }
+                        beginList()
                     }
                     .accessibilityIdentifier("testConnectionButton")
                     .disabled(operation != nil)
@@ -100,42 +101,15 @@ struct ContentView: View {
                 Section("Read-only network benchmark") {
                     Text("Samples up to 32 data files in randomized concurrency order; discards downloaded bytes and does not change the backup.")
                         .font(.footnote)
+                    if let benchmarkStatus {
+                        Text(benchmarkStatus).accessibilityIdentifier("benchmarkStatus")
+                    }
+                    Button("Run network benchmark", action: beginBenchmark)
+                        .disabled(operation != nil)
+                    if activeCardAction == .benchmark {
+                        Button("Cancel benchmark") { operation?.cancel() }
+                    }
                     Text(benchmarkSummary).font(.footnote)
-                    Button("Run network benchmark") {
-                        start {
-                            let probe = EZShareClient()
-                            let began = ProcessInfo.processInfo.systemUptime
-                            var pending = [CardAddress.root]
-                            var seen = Set<URL>()
-                            var samples: [CardEntry] = []
-                            while let directory = pending.popLast(), seen.count < 40, samples.count < 32 {
-                                try Task.checkCancellation()
-                                guard seen.insert(directory).inserted else { continue }
-                                for entry in try await probe.list(directory) {
-                                    if entry.isDirectory { pending.append(entry.url) }
-                                    else if directory != CardAddress.root && entry.name.lowercased().hasSuffix(".edf") && samples.count < 32 { samples.append(entry) }
-                                }
-                            }
-                            let discovery = ProcessInfo.processInfo.systemUptime - began
-                            guard !samples.isEmpty else { benchmarkSummary = "No eligible sample files found"; return }
-                            var lines = [String(format: "Discovery: %.2fs", discovery)]
-                            for width in [1, 2, 4, 8].shuffled() {
-                                try Task.checkCancellation()
-                                let probe = EZShareClient(transport: LocalCardTransport(maxConnections: width))
-                                await probe.diagnostics.reset()
-                                let start = ProcessInfo.processInfo.systemUptime
-                                let pass = try await CardBenchmark.run(samples: samples, concurrentDownloads: width, client: probe)
-                                let seconds = ProcessInfo.processInfo.systemUptime - start
-                                lines.append(String(format: "%d concurrent: %d/%d files, %d failed, %d bytes, %.2fs, %.2f KB/s",
-                                                    width, pass.completed, samples.count, pass.failed, pass.bytes, seconds,
-                                                    Double(pass.bytes) / max(seconds, 0.001) / 1000))
-                                lines.append(await probe.diagnostics.summary())
-                                benchmarkSummary = lines.joined(separator: "\n")
-                            }
-                            benchmarkSummary += "\nDiscovery HTTP: " + (await probe.diagnostics.summary())
-                            status = "Benchmark complete."
-                        }
-                    }.disabled(operation != nil)
                 }
 
                 Section("Export to SleepHQ") {
@@ -160,13 +134,18 @@ struct ContentView: View {
             }
             .navigationTitle("CPAP Sync")
             .sheet(isPresented: $showWiFiSettings, onDismiss: {
-                let resume = restartAfterSetup
+                let resume = restartAfterSetup ? actionNeedingSetup : nil
                 restartAfterSetup = false
-                setupForSync = false
-                if resume { beginSync() }
+                actionNeedingSetup = nil
+                switch resume {
+                case .some(.sync): beginSync()
+                case .some(.list): beginList()
+                case .some(.benchmark): beginBenchmark()
+                case nil: break
+                }
             }) {
                 CardWiFiSettings {
-                    restartAfterSetup = setupForSync
+                    restartAfterSetup = actionNeedingSetup != nil
                 }
             }
             .confirmationDialog("Delete downloaded data from this iPhone? The SD card will not be modified.", isPresented: $resetConfirmation) {
@@ -246,16 +225,14 @@ struct ContentView: View {
 
     @MainActor
     private func syncToFiles(_ directory: URL) {
-        start {
+        guard operation == nil else {
+            directory.stopAccessingSecurityScopedResource()
+            return
+        }
+        start(for: .sync) {
             defer { directory.stopAccessingSecurityScopedResource() }
             do {
-                try await CardWiFi.flow().run(stage: { stage in
-                    switch stage {
-                    case .checking: status = "Checking the local card…"
-                    case .requestingJoin: status = "Waiting for iOS to join the card’s Wi-Fi…"
-                    case .waitingForCard: status = "Wi-Fi checked. Waiting for the card to respond…"
-                    }
-                }, transfer: {
+                try await withCardConnection(for: .sync) {
                     report = SyncReport()
                     status = "Downloading CPAP files into the selected folder…"
                     await client.diagnostics.reset()
@@ -266,12 +243,8 @@ struct ContentView: View {
                         await MainActor.run { report = update }
                     }
                     try Task.checkCancellation()
-                })
+                }
                 status = "Sync complete. Your files are in the selected folder."
-            } catch CardConnectionError.setupRequired {
-                status = CardConnectionError.setupRequired.localizedDescription
-                setupForSync = true
-                showWiFiSettings = true
             } catch let error as CocoaError {
                 if [.fileNoSuchFile, .fileReadNoSuchFile, .fileReadNoPermission,
                     .fileWriteNoPermission, .fileWriteVolumeReadOnly].contains(error.code) {
@@ -284,20 +257,98 @@ struct ContentView: View {
     }
 
     @MainActor
-    private func start(_ work: @escaping @MainActor () async throws -> Void) {
-        status = "Working…"
+    private func beginList() {
+        start(for: .list) {
+            try await withCardConnection(for: .list) {
+                entries = try await client.list()
+                status = "Connected. Found \(entries.count) root entries."
+            }
+        }
+    }
+
+    @MainActor
+    private func beginBenchmark() {
+        start(for: .benchmark) {
+            benchmarkSummary = "Not run"
+            try await withCardConnection(for: .benchmark) {
+                let probe = EZShareClient()
+                setStatus("Finding sample files…", for: .benchmark)
+                let began = ProcessInfo.processInfo.systemUptime
+                var pending = [CardAddress.root]
+                var seen = Set<URL>()
+                var samples: [CardEntry] = []
+                while let directory = pending.popLast(), seen.count < 40, samples.count < 32 {
+                    try Task.checkCancellation()
+                    guard seen.insert(directory).inserted else { continue }
+                    for entry in try await probe.list(directory) {
+                        if entry.isDirectory { pending.append(entry.url) }
+                        else if directory != CardAddress.root && entry.name.lowercased().hasSuffix(".edf") && samples.count < 32 { samples.append(entry) }
+                    }
+                }
+                let discovery = ProcessInfo.processInfo.systemUptime - began
+                guard !samples.isEmpty else { setStatus("No eligible sample files found.", for: .benchmark); return }
+                var lines = [String(format: "Discovery: %.2fs", discovery)]
+                for (index, width) in [1, 2, 4, 8].shuffled().enumerated() {
+                    setStatus("Round \(index + 1) of 4: \(width) concurrent downloads…", for: .benchmark)
+                    try Task.checkCancellation()
+                    let probe = EZShareClient(transport: LocalCardTransport(maxConnections: width))
+                    await probe.diagnostics.reset()
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let pass = try await CardBenchmark.run(samples: samples, concurrentDownloads: width, client: probe)
+                    let seconds = ProcessInfo.processInfo.systemUptime - start
+                    lines.append(String(format: "%d concurrent: %d/%d files, %d failed, %d bytes, %.2fs, %.2f KB/s",
+                                        width, pass.completed, samples.count, pass.failed, pass.bytes, seconds,
+                                        Double(pass.bytes) / max(seconds, 0.001) / 1000))
+                    lines.append(await probe.diagnostics.summary())
+                    benchmarkSummary = lines.joined(separator: "\n")
+                }
+                benchmarkSummary += "\nDiscovery HTTP: " + (await probe.diagnostics.summary())
+                setStatus("Benchmark complete.", for: .benchmark)
+            }
+        }
+    }
+
+    @MainActor
+    private func withCardConnection(for action: CardAction, transfer: () async throws -> Void) async throws {
+        try await CardWiFi.flow().run(stage: { stage in
+            switch stage {
+            case .checking: setStatus("Checking the local card…", for: action)
+            case .requestingJoin: setStatus("Waiting for iOS to join the card’s Wi-Fi…", for: action)
+            case .waitingForCard: setStatus("Wi-Fi checked. Waiting for the card to respond…", for: action)
+            }
+        }, transfer: transfer)
+    }
+
+    @MainActor
+    private func setStatus(_ message: String, for action: CardAction) {
+        status = message
+        if action == .benchmark { benchmarkStatus = message }
+    }
+
+    @MainActor
+    private func start(for action: CardAction, _ work: @escaping @MainActor () async throws -> Void) {
+        guard operation == nil else { return }
+        activeCardAction = action
+        setStatus("Working…", for: action)
         operation = Task {
-            defer { operation = nil }
+            defer {
+                activeCardAction = nil
+                operation = nil
+            }
             do {
                 try await work()
             } catch is CancellationError {
-                status = "Cancelled. Previously downloaded complete files were retained."
+                setStatus(action == .sync ? "Cancelled. Previously downloaded complete files were retained." : "Cancelled.", for: action)
+            } catch CardConnectionError.setupRequired {
+                setStatus(CardConnectionError.setupRequired.localizedDescription, for: action)
+                actionNeedingSetup = action
+                showWiFiSettings = true
             } catch let error as CardConnectionError {
-                status = error.localizedDescription
+                setStatus(error.localizedDescription, for: action)
             } catch let error as CardError {
-                status = error.localizedDescription
+                setStatus(error.localizedDescription, for: action)
             } catch {
-                status = "Could not complete the operation. Check Wi-Fi, local network access, and available storage."
+                setStatus("Could not complete the operation. Check Wi-Fi, local network access, and available storage.", for: action)
             }
         }
     }
