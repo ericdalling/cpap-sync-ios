@@ -20,7 +20,8 @@ struct ContentView: View {
     @State private var selectDestination = false
     @State private var pickerStartsSync = false
     @State private var networkSummary = "No measurements yet"
-    @State private var benchmarkSummary = "Not run"
+    @State private var benchmarkSummary = ""
+    @State private var benchmarkCopied = false
     @State private var benchmarkStatus: String?
     @State private var syncStarted: Double?
     @State private var syncClock: Double = 0
@@ -93,8 +94,8 @@ struct ContentView: View {
                         .font(.system(.footnote, design: .monospaced))
                         .textSelection(.enabled)
                     if syncStarted != nil { Text("Live elapsed: \(Int(syncClock)) seconds") }
-                    Button("Copy diagnostic report") {
-                        UIPasteboard.general.string = report.diagnosticSummary + "\n" + networkSummary + "\nBenchmark: " + benchmarkSummary
+                    Button("Copy sync report") {
+                        UIPasteboard.general.string = report.diagnosticSummary + "\n" + networkSummary
                     }
                 }
 
@@ -109,7 +110,18 @@ struct ContentView: View {
                     if activeCardAction == .benchmark {
                         Button("Cancel benchmark") { operation?.cancel() }
                     }
-                    Text(benchmarkSummary).font(.footnote)
+                    if !benchmarkSummary.isEmpty {
+                        Button("Copy benchmark report") {
+                            UIPasteboard.general.string = benchmarkSummary
+                            benchmarkCopied = true
+                        }
+                        if benchmarkCopied {
+                            Text("Benchmark report copied.").font(.footnote)
+                        }
+                    }
+                    Text(benchmarkSummary.isEmpty ? "Not run" : benchmarkSummary)
+                        .font(.footnote)
+                        .textSelection(.enabled)
                 }
 
                 Section("Export to SleepHQ") {
@@ -269,7 +281,8 @@ struct ContentView: View {
     @MainActor
     private func beginBenchmark() {
         start(for: .benchmark) {
-            benchmarkSummary = "Not run"
+            benchmarkSummary = ""
+            benchmarkCopied = false
             try await withCardConnection(for: .benchmark) {
                 let probe = EZShareClient()
                 setStatus("Finding sample files…", for: .benchmark)
@@ -301,8 +314,10 @@ struct ContentView: View {
                                         Double(pass.bytes) / max(seconds, 0.001) / 1000))
                     lines.append(await probe.diagnostics.summary())
                     benchmarkSummary = lines.joined(separator: "\n")
+                    benchmarkCopied = false
                 }
                 benchmarkSummary += "\nDiscovery HTTP: " + (await probe.diagnostics.summary())
+                benchmarkCopied = false
                 setStatus("Benchmark complete.", for: .benchmark)
             }
         }
