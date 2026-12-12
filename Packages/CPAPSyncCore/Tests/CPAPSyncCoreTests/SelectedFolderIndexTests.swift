@@ -16,6 +16,7 @@ private actor IndexedCardFixture: CardTransport {
     private var responses: [String: Data] = [:]
     private var calls: [String: Int] = [:]
     private var order: [String] = []
+    private var stalls: [String: Int] = [:]
 
     init() {
         let formatter = DateFormatter()
@@ -50,14 +51,25 @@ private actor IndexedCardFixture: CardTransport {
     }
 
     func set(_ url: String, _ data: Data?) { responses[url] = data }
+    func stall(_ url: String, attempts: Int) { stalls[url] = attempts }
     func count(_ url: String) -> Int { calls[url, default: 0] }
     func requests() -> [String] { order }
     func get(_ url: URL) async throws -> Data {
         order.append(url.absoluteString)
         calls[url.absoluteString, default: 0] += 1
+        if let remaining = stalls[url.absoluteString], remaining > 0 {
+            stalls[url.absoluteString] = remaining - 1
+            try await Task.sleep(for: .seconds(5))
+        }
         guard let data = responses[url.absoluteString] else { throw CardError.invalidListing }
         return data
     }
+}
+
+private actor TerminalReport {
+    private var value = SyncReport()
+    func save(_ report: SyncReport) { value = report }
+    func read() -> SyncReport { value }
 }
 
 final class SelectedFolderIndexTests: XCTestCase {
@@ -75,6 +87,89 @@ final class SelectedFolderIndexTests: XCTestCase {
 
     private let fast = SyncOptions(concurrentDownloads: 1, trustHistoricalMetadata: true)
     private let verify = SyncOptions(concurrentDownloads: 1, forceFullRefresh: true, trustHistoricalMetadata: true)
+
+    func testStallYieldsToUsefulTransfersAndRetriesOnlyUnresolvedFile() async throws {
+        try await withFixture { destination, cache, fixture, original in
+            _ = try await original.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            let baseline = await fixture.requests().count
+            await fixture.stall(IndexedCardFixture.latestFile, attempts: 1)
+            await fixture.set(IndexedCardFixture.rootSummary, Data([20, 21]))
+            let sync = CardSync(client: EZShareClient(transport: fixture),
+                                selectedDeadlines: .init(firstAttempt: .milliseconds(180),
+                                                         retryAttempt: .milliseconds(300), retryPass: .seconds(1)))
+            let result = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            let subsequent = Array((await fixture.requests()).dropFirst(baseline))
+            XCTAssertEqual(result.skipped, 2)
+            XCTAssertEqual(result.unresolvedDownloads, 0)
+            XCTAssertEqual(result.changed, 1)
+            XCTAssertFalse(subsequent.contains(IndexedCardFixture.oldFile))
+            XCTAssertFalse(subsequent.contains(IndexedCardFixture.otherFile))
+            XCTAssertEqual(subsequent.filter { $0 == IndexedCardFixture.rootSummary }.count, 1)
+            let attempts = subsequent.indices.filter { subsequent[$0] == IndexedCardFixture.latestFile }
+            XCTAssertEqual(attempts.count, 2)
+            let first = try XCTUnwrap(attempts.first)
+            let healed = try XCTUnwrap(attempts.last)
+            let useful = try XCTUnwrap(subsequent.firstIndex(of: IndexedCardFixture.rootSummary))
+            XCTAssertLessThan(first, useful)
+            XCTAssertLessThan(useful, healed)
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("STR.edf")), Data([20, 21]))
+        }
+    }
+
+    func testPersistentStallReportsIncompleteAndKeepsPreviousCopy() async throws {
+        try await withFixture { destination, cache, fixture, original in
+            _ = try await original.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            let baseline = await fixture.count(IndexedCardFixture.latestFile)
+            await fixture.stall(IndexedCardFixture.latestFile, attempts: 5)
+            await fixture.set(IndexedCardFixture.latestFile, Data([11, 12]))
+            await fixture.set(IndexedCardFixture.rootSummary, Data([20, 21]))
+            let sync = CardSync(client: EZShareClient(transport: fixture),
+                                selectedDeadlines: .init(firstAttempt: .milliseconds(180),
+                                                         retryAttempt: .milliseconds(300), retryPass: .seconds(1)))
+            let captured = TerminalReport()
+            do {
+                _ = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast) {
+                    await captured.save($0)
+                }
+                XCTFail("A pending file must not report a successful sync")
+            } catch is SyncFailure {}
+            let final = await captured.read()
+            let calls = await fixture.count(IndexedCardFixture.latestFile)
+            XCTAssertEqual(calls - baseline, 2)
+            XCTAssertEqual(final.unresolvedDownloads, 1)
+            XCTAssertNil(final.activeFile)
+            XCTAssertEqual(final.skipped, 2)
+            XCTAssertFalse(final.diagnosticSummary.contains("same.edf"))
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("STR.edf")), Data([20, 21]))
+            let oldLiveCopy = try XCTUnwrap(FileManager.default.subpaths(atPath: destination.path)?
+                .first { $0.hasSuffix("/same.edf") && !$0.contains("20210101") })
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(oldLiveCopy)), Data([9, 10]))
+        }
+    }
+
+    func testCancelAfterUsefulTransferDoesNotStartDeferredRetry() async throws {
+        try await withFixture { destination, cache, fixture, original in
+            _ = try await original.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            let baseline = await fixture.count(IndexedCardFixture.latestFile)
+            await fixture.stall(IndexedCardFixture.latestFile, attempts: 1)
+            await fixture.set(IndexedCardFixture.rootSummary, Data([20, 21]))
+            let sync = CardSync(client: EZShareClient(transport: fixture),
+                                selectedDeadlines: .init(firstAttempt: .milliseconds(180),
+                                                         retryAttempt: .milliseconds(300), retryPass: .seconds(1)))
+            let task = Task {
+                try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast) {
+                    if $0.inventoryComplete, $0.changed > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            }
+            do {
+                _ = try await task.value
+                XCTFail("Expected cancellation")
+            } catch is CancellationError {}
+            let calls = await fixture.count(IndexedCardFixture.latestFile)
+            XCTAssertEqual(calls - baseline, 1)
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("STR.edf")), Data([20, 21]))
+        }
+    }
 
     func testPrefilledBackupPlansBeforeTransfersAndSeparatesUnverifiedCopies() async throws {
         try await withFixture { destination, cache, fixture, sync in

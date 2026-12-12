@@ -321,17 +321,51 @@ public struct EZShareClient: Sendable {
     public let diagnostics = NetworkDiagnostics()
     private let transport: any CardTransport
     public init(transport: any CardTransport = LocalCardTransport()) { self.transport = transport }
-    private func request(_ url: URL) async throws -> Data {
-        for attempt in 0..<3 {
+    static func isRetryable(_ error: Error) -> Bool {
+        if let network = error as? URLError {
+            return [.timedOut, .networkConnectionLost, .cannotConnectToHost,
+                    .notConnectedToInternet].contains(network.code)
+        }
+        if case CardError.httpStatus(let status) = error {
+            return status == 429 || (500...599).contains(status)
+        }
+        return false
+    }
+
+    private func fetch(_ url: URL, measurement: CardHTTPMeasurementSlot) async throws -> Data {
+        if let measurable = transport as? any MeasuringCardTransport {
+            return try await measurable.get(url, measurement: measurement)
+        }
+        return try await transport.get(url)
+    }
+
+    private func request(_ url: URL, attempts: Int = 3, deadline: Duration? = nil,
+                         deferredRetry: Bool = false) async throws -> Data {
+        for attempt in 0..<attempts {
             try Task.checkCancellation()
             let began = ProcessInfo.processInfo.systemUptime
             let measurement = CardHTTPMeasurementSlot()
             do {
+                if deferredRetry { await diagnostics.retry(seconds: 0) }
                 let data: Data
-                if let measurable = transport as? any MeasuringCardTransport {
-                    data = try await measurable.get(url, measurement: measurement)
+                if let deadline {
+                    // Absolute per-attempt cap, even when slowly arriving bytes keep
+                    // URLSession's inactivity timeout from firing. The losing task
+                    // is canceled before this attempt releases its worker.
+                    let expires = ContinuousClock.now.advanced(by: deadline)
+                    data = try await withThrowingTaskGroup(of: Data.self) { group in
+                        group.addTask { try await fetch(url, measurement: measurement) }
+                        group.addTask {
+                            try await ContinuousClock().sleep(until: expires)
+                            throw URLError(.timedOut)
+                        }
+                        defer { group.cancelAll() }
+                        guard let first = try await group.next() else { throw CardError.badResponse }
+                        guard ContinuousClock.now < expires else { throw URLError(.timedOut) }
+                        return first
+                    }
                 } else {
-                    data = try await transport.get(url)
+                    data = try await fetch(url, measurement: measurement)
                 }
                 await diagnostics.recordAttempt(seconds: ProcessInfo.processInfo.systemUptime - began,
                                                 bytes: data.count, failed: false, timeout: false,
@@ -343,16 +377,7 @@ public struct EZShareClient: Sendable {
                                                 bytes: 0, failed: true, timeout: timeout,
                                                 download: url.path == "/download", measurement: measurement.read())
                 if Task.isCancelled || error is CancellationError { throw CancellationError() }
-                let retryable: Bool
-                if let network = error as? URLError {
-                    retryable = [.timedOut, .networkConnectionLost, .cannotConnectToHost,
-                                 .notConnectedToInternet].contains(network.code)
-                } else if case CardError.httpStatus(let status) = error {
-                    retryable = status == 429 || (500...599).contains(status)
-                } else {
-                    retryable = false
-                }
-                guard retryable && attempt < 2 else { throw error }
+                guard Self.isRetryable(error) && attempt + 1 < attempts else { throw error }
                 await diagnostics.retry(seconds: Double(250 * (1 << attempt)) / 1000)
                 try await Task.sleep(nanoseconds: UInt64(250 * (1 << attempt)) * 1_000_000)
             }
@@ -367,6 +392,11 @@ public struct EZShareClient: Sendable {
         }
         return try DirectoryParser.parse(text, relativeTo: directory)
     }
+    func downloadAttempt(_ entry: CardEntry, deadline: Duration, retry: Bool) async throws -> Data {
+        guard !entry.isDirectory, CardAddress.valid(entry.url, directory: false) else { throw CardError.invalidLink }
+        return try await request(entry.url, attempts: 1, deadline: deadline, deferredRetry: retry)
+    }
+
     public func download(_ entry: CardEntry) async throws -> Data {
         guard !entry.isDirectory, CardAddress.valid(entry.url, directory: false) else { throw CardError.invalidLink }
         return try await request(entry.url)
