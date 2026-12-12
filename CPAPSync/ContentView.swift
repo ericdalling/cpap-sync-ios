@@ -17,6 +17,7 @@ struct ContentView: View {
     @State private var pickingExport = false
     @State private var resetConfirmation = false
     @AppStorage("syncDestinationBookmark") private var destinationBookmark: Data?
+    @AppStorage("fastHistoricalSync") private var fastHistoricalSync = false
     @State private var selectDestination = false
     @State private var pickerStartsSync = false
     @State private var networkSummary = "No measurements yet"
@@ -72,6 +73,10 @@ struct ContentView: View {
                         selectDestination = true
                     }
                     .disabled(operation != nil)
+                    Toggle("Fast historical sync", isOn: $fastHistoricalSync)
+                        .disabled(operation != nil)
+                    Text("Fast mode skips previously verified older DATALOG files with matching listing metadata. Card timestamps and sizes are not content hashes. Turn off to verify every file, or after changing cards.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     Button("Start Sync", action: beginSync)
                     .accessibilityIdentifier("syncButton")
                     .disabled(operation != nil)
@@ -251,7 +256,11 @@ struct ContentView: View {
                     try Task.checkCancellation()
                     syncStarted = ProcessInfo.processInfo.systemUptime
                     defer { syncStarted = nil }
-                    report = try await CardSync(client: client).sync(toSelectedFolder: directory) { update in
+                    let indexDirectory = backup.deletingLastPathComponent()
+                        .appendingPathComponent("SelectedFolderIndexes", isDirectory: true)
+                    report = try await CardSync(client: client).sync(
+                        toSelectedFolder: directory, indexDirectory: indexDirectory,
+                        options: SyncOptions(trustHistoricalMetadata: fastHistoricalSync)) { update in
                         await MainActor.run { report = update }
                     }
                     try Task.checkCancellation()

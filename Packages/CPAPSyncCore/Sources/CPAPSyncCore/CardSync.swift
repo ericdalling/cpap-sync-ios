@@ -16,10 +16,14 @@ public struct SyncReport: Sendable, Equatable {
     public var metadataPresent = 0
     public var metadataMissing = 0
     public var slowestDownload: TimeInterval = 0
+    public var historicalIndexStatus = "Not in use"
+    public var historicalCandidates = 0
+    public var metadataConflicts = 0
+    public var indexFailures = 0
     public var downloaded: Int { files - skipped }
     public var effectiveKBps: Double { elapsed > 0 ? Double(bytes) / elapsed / 1000 : 0 }
     public var diagnosticSummary: String {
-        "Files: \(files), downloaded: \(downloaded), skipped: \(skipped)\nBytes: \(bytes)\nElapsed: \(elapsed)s, effective KB/s: \(effectiveKBps)\nDirectories: \(directories), discovery: \(discoverySeconds)s\nDownload request time (including retries): \(downloadSeconds)s, slowest: \(slowestDownload)s\nLocal processing: \(localSeconds)s, index writes: \(indexSeconds)s\nMetadata present: \(metadataPresent), absent: \(metadataMissing)"
+        "Files: \(files), downloaded: \(downloaded), skipped: \(skipped)\nBytes: \(bytes)\nElapsed: \(elapsed)s, effective KB/s: \(effectiveKBps)\nDirectories: \(directories), discovery: \(discoverySeconds)s\nDownload request time (including retries): \(downloadSeconds)s, slowest: \(slowestDownload)s\nLocal processing: \(localSeconds)s, index writes: \(indexSeconds)s\nMetadata present: \(metadataPresent), absent: \(metadataMissing)\nHistorical index: \(historicalIndexStatus)\nHistorical candidates: \(historicalCandidates), metadata conflicts: \(metadataConflicts), index failures: \(indexFailures)"
     }
     public init() {}
 }
@@ -32,9 +36,12 @@ public struct SyncFailure: Error, LocalizedError, Sendable {
 public struct SyncOptions: Sendable {
     public let concurrentDownloads: Int
     public let forceFullRefresh: Bool
-    public init(concurrentDownloads: Int = 4, forceFullRefresh: Bool = false) {
+    public let trustHistoricalMetadata: Bool
+    public init(concurrentDownloads: Int = 4, forceFullRefresh: Bool = false,
+                trustHistoricalMetadata: Bool = false) {
         self.concurrentDownloads = min(4, max(1, concurrentDownloads))
         self.forceFullRefresh = forceFullRefresh
+        self.trustHistoricalMetadata = trustHistoricalMetadata
     }
 }
 public struct CardSync: Sendable {
@@ -50,17 +57,19 @@ public struct CardSync: Sendable {
     // Skip only older DATALOG files with stable listing metadata and a verified
     // local index record. Re-download anything ambiguous. Writes stay atomic.
     public func sync(to root: URL, options: SyncOptions = SyncOptions(), progress: @Sendable (SyncReport) async -> Void = { _ in }) async throws -> SyncReport {
-        try await sync(to: root, selectedFolder: false, options: options, progress: progress)
+        try await sync(to: root, selectedFolder: false, indexDirectory: nil, options: options, progress: progress)
     }
 
     /// The caller must hold access to the folder for the entire operation.
-    /// Existing provider files without a trustworthy remote validator are compared by bytes.
-    public func sync(toSelectedFolder root: URL, options: SyncOptions = SyncOptions(),
+    /// Pass an app-private index directory outside the selected folder to record
+    /// completed files. Fast historical skips require explicit opt-in.
+    public func sync(toSelectedFolder root: URL, indexDirectory: URL? = nil,
+                     options: SyncOptions = SyncOptions(),
                      progress: @Sendable (SyncReport) async -> Void = { _ in }) async throws -> SyncReport {
-        try await sync(to: root, selectedFolder: true, options: options, progress: progress)
+        try await sync(to: root, selectedFolder: true, indexDirectory: indexDirectory, options: options, progress: progress)
     }
 
-    private func sync(to root: URL, selectedFolder: Bool, options: SyncOptions,
+    private func sync(to root: URL, selectedFolder: Bool, indexDirectory: URL?, options: SyncOptions,
                       progress: @Sendable (SyncReport) async -> Void) async throws -> SyncReport {
         let fm = FileManager.default
         var root = root
@@ -77,6 +86,43 @@ public struct CardSync: Sendable {
         let started = ProcessInfo.processInfo.systemUptime
         func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
         var incrementalIndex = selectedFolder ? IncrementalIndex() : IncrementalIndex.load(for: root)
+        var selectedIndex = SelectedFolderIndex()
+        var selectedIndexURL: URL?
+        var dirtyRecords = 0
+        if selectedFolder, let indexDirectory {
+            let indexStart = now()
+            do {
+                let url = try SelectedFolderIndex.location(for: root, in: indexDirectory)
+                selectedIndex = SelectedFolderIndex.load(at: url)
+                selectedIndexURL = url
+                report.historicalIndexStatus = "Awaiting source identification"
+            } catch {
+                report.indexFailures += 1
+                report.historicalIndexStatus = "Unavailable; verifying bytes"
+            }
+            report.indexSeconds += now() - indexStart
+        }
+        // Compact/checkpoint in batches, not an O(n) JSON rewrite per file.
+        // Completed work is also saved on success, cancellation and failure.
+        func checkpointSelectedIndex(force: Bool = false) {
+            guard let url = selectedIndexURL, dirtyRecords > 0, force || dirtyRecords >= 512 else { return }
+            let indexStart = now()
+            do {
+                try selectedIndex.save(at: url)
+                dirtyRecords = 0
+            } catch {
+                // The index is optional; a provider/index write failure must not
+                // invalidate completed backup bytes or abort a sync.
+                report.indexFailures += 1
+                report.historicalIndexStatus = "Index write failed; verifying remaining bytes"
+                // An older persisted record may be stale (especially after an
+                // audit conflict). Discard only this optional app-private cache.
+                try? fm.removeItem(at: url)
+                selectedIndexURL = nil
+            }
+            report.indexSeconds += now() - indexStart
+        }
+        var identityParts: [String: String] = [:]
         var pending: [(URL, URL, Int, String)] = [(CardAddress.root, root, 0, "")]
         var visited = Set<URL>()
         var entriesSeen = 0
@@ -98,7 +144,8 @@ public struct CardSync: Sendable {
                 report.directories += 1
                 report.elapsed = now() - started
                 await progress(report)
-                var downloadItems: [(CardEntry, URL, String)] = []
+                var downloadItems: [(CardEntry, URL, String, Bool)] = []
+                var skippedInDirectory = 0
                 for entry in entries {
                     try Task.checkCancellation()
                     entriesSeen += 1
@@ -127,17 +174,31 @@ public struct CardSync: Sendable {
                         // size: they must always be fetched and compared.
                         if entry.stamp == nil { report.metadataMissing += 1 } else { report.metadataPresent += 1 }
                         let stableDatalog = displayPath.uppercased().hasPrefix("DATALOG/")
-                        if !selectedFolder && stableDatalog && incrementalIndex.shouldSkip(displayPath, stamp: entry.stamp,
-                                                               file: destination, force: options.forceFullRefresh) {
+                        let historicalCandidate = selectedFolder && selectedIndexURL != nil &&
+                            selectedIndex.candidate(displayPath, stamp: entry.stamp, file: destination)
+                        if historicalCandidate { report.historicalCandidates += 1 }
+                        let skipHistorical = historicalCandidate && options.trustHistoricalMetadata && !options.forceFullRefresh
+                        let skipPrivate = !selectedFolder && stableDatalog &&
+                            incrementalIndex.shouldSkip(displayPath, stamp: entry.stamp, file: destination,
+                                                        force: options.forceFullRefresh)
+                        if skipHistorical || skipPrivate {
                             report.files += 1
                             report.unchanged += 1
                             report.skipped += 1
-                            report.elapsed = now() - started
-                            await progress(report)
+                            skippedInDirectory += 1
+                            // Avoid thousands of MainActor updates on an unchanged card.
+                            if skippedInDirectory % 128 == 0 {
+                                report.elapsed = now() - started
+                                await progress(report)
+                            }
                         } else {
-                            downloadItems.append((entry, destination, displayPath))
+                            downloadItems.append((entry, destination, displayPath, historicalCandidate))
                         }
                     }
+                }
+                if skippedInDirectory > 0 {
+                    report.elapsed = now() - started
+                    await progress(report)
                 }
                 // Bound parallel downloads and reduce concurrency after slow requests.
                 try await withThrowingTaskGroup(of: (Int, Result<Data, Error>, TimeInterval).self) { group in
@@ -182,8 +243,29 @@ public struct CardSync: Sendable {
                         let localStart = now()
                         do {
                             if selectedFolder {
-                                if try SelectedFolderStorage.update(item.1, with: data) { report.changed += 1 }
+                                let result = try SelectedFolderStorage.updateVerified(item.1, with: data)
+                                if result.changed { report.changed += 1 }
                                 else { report.unchanged += 1 }
+                                if selectedIndexURL != nil {
+                                    if relative.isEmpty &&
+                                        SelectedFolderIndex.isIdentityFile(item.0.name) && !data.isEmpty {
+                                        identityParts[item.0.name.lowercased()] = SelectedFolderIndex.digest(data)
+                                    }
+                                    if item.3 && result.changed {
+                                        // A verification run detected bytes changing despite
+                                        // matching metadata. Quarantine this source heuristic.
+                                        report.metadataConflicts += 1
+                                        if !selectedIndex.metadataConflict {
+                                            selectedIndex.metadataConflict = true
+                                            dirtyRecords += 1
+                                        }
+                                        report.historicalIndexStatus = "Metadata conflict; verifying bytes"
+                                    }
+                                    if !relative.isEmpty &&
+                                        selectedIndex.record(item.2, stamp: item.0.stamp, local: result.fingerprint) {
+                                        dirtyRecords += 1
+                                    }
+                                }
                             } else if let old = try? Data(contentsOf: item.1), old == data {
                                 report.unchanged += 1
                             } else {
@@ -214,6 +296,7 @@ public struct CardSync: Sendable {
                                 throw SyncFailure(path: item.2, details: "Incremental index error: " + error.localizedDescription)
                             }
                         }
+                        checkpointSelectedIndex()
                         report.files += 1
                         report.bytes += data.count
                         report.activeFile = item.2
@@ -222,8 +305,24 @@ public struct CardSync: Sendable {
                         await queue()
                     }
                 }
+                if selectedFolder && relative.isEmpty && selectedIndexURL != nil {
+                    // All root files (including identification) finish before nested
+                    // folders are processed, so no stale source can authorize a skip.
+                    let fingerprint = SelectedFolderIndex.sourceFingerprint(identityParts)
+                    if selectedIndex.bind(to: fingerprint) { dirtyRecords += 1 }
+                    if fingerprint == nil {
+                        report.historicalIndexStatus = "Identification unavailable; verifying bytes"
+                    } else if selectedIndex.metadataConflict {
+                        report.historicalIndexStatus = "Metadata conflict; verifying bytes"
+                    } else {
+                        report.historicalIndexStatus = options.trustHistoricalMetadata && !options.forceFullRefresh
+                            ? "Fast historical sync" : "Full-byte verification"
+                    }
+                    checkpointSelectedIndex(force: true)
+                }
             }
         } catch {
+            checkpointSelectedIndex(force: true)
             // Publish terminal counters even when the caller keeps the last progress
             // instead of receiving a successful return value.
             report.activeFile = nil
@@ -232,6 +331,7 @@ public struct CardSync: Sendable {
             try Task.checkCancellation()
             throw error
         }
+        checkpointSelectedIndex(force: true)
         report.activeFile = nil
         report.elapsed = now() - started
         await progress(report)
