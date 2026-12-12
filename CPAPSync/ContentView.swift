@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var restartAfterSetup = false
     @State private var entries: [CardEntry] = []
     @State private var report = SyncReport()
+    @State private var transferProgress = SyncTransferProgress()
     @State private var operation: Task<Void, Never>?
     @State private var activeCardAction: CardAction?
     @State private var pickingExport = false
@@ -84,8 +85,9 @@ struct ContentView: View {
                     Button("Start Sync", action: beginSync)
                     .accessibilityIdentifier("syncButton")
                     .disabled(operation != nil)
+                    syncProgressRow
                     Button("Cancel sync") { operation?.cancel() }
-                        .disabled(operation == nil)
+                        .disabled(activeCardAction != .sync)
                     Button("Export existing app backup") {
                         pickingExport = true
                         selectDestination = true
@@ -177,6 +179,7 @@ struct ContentView: View {
                         }
                         try CardSync.clearIndex(for: backup)
                         report = SyncReport()
+                        transferProgress = SyncTransferProgress()
                         status = "Local backup deleted."
                     } catch {
                         status = "Could not delete local backup."
@@ -244,6 +247,48 @@ struct ContentView: View {
         selectDestination = true
     }
 
+    @ViewBuilder
+    private var syncProgressRow: some View {
+        if let queue = transferProgress.queue {
+            if queue.total == 0 {
+                Text("No downloads queued after the scan.")
+                    .font(.subheadline)
+                    .accessibilityIdentifier("syncProgressEmpty")
+            } else if activeCardAction == .sync {
+                ProgressView(value: Double(queue.completed), total: Double(queue.total)) {
+                    Text("Downloading queued files")
+                } currentValueLabel: {
+                    Text("\(queue.completed) of \(queue.total) files complete")
+                        .monospacedDigit()
+                }
+                .accessibilityLabel("Sync download progress")
+                .accessibilityValue("\(queue.completed) of \(queue.total) files complete")
+                .accessibilityIdentifier("syncDownloadProgress")
+            } else {
+                Text("\(queue.completed) of \(queue.total) queued downloads complete")
+                    .font(.subheadline)
+                    .monospacedDigit()
+                    .accessibilityIdentifier("syncDownloadResult")
+            }
+        } else if activeCardAction == .sync {
+            if syncStarted == nil {
+                ProgressView("Connecting to the card…")
+                    .accessibilityIdentifier("syncConnectingProgress")
+            } else {
+                ProgressView {
+                    VStack(alignment: .leading) {
+                        Text("Scanning card and folder…")
+                        Text("\(report.directories) folders scanned · \(report.skipped) transfers skipped")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                .accessibilityIdentifier("syncScanProgress")
+            }
+        }
+    }
+
     @MainActor
     private func syncToFiles(_ directory: URL) {
         guard operation == nil else {
@@ -254,9 +299,8 @@ struct ContentView: View {
             defer { directory.stopAccessingSecurityScopedResource() }
             do {
                 try await withCardConnection(for: .sync) {
-                    report = SyncReport()
                     let useFastMode = fastHistoricalSync
-                    status = useFastMode ? "Scanning the card and selected folder…" : "Verifying files in the selected folder…"
+                    status = "Scanning the card and selected folder…"
                     await client.diagnostics.reset()
                     try Task.checkCancellation()
                     syncStarted = ProcessInfo.processInfo.systemUptime
@@ -268,8 +312,12 @@ struct ContentView: View {
                         options: SyncOptions(trustHistoricalMetadata: useFastMode)) { update in
                         await MainActor.run {
                             report = update
+                            transferProgress.observe(inventoryComplete: update.inventoryComplete,
+                                                     totalDownloads: update.downloaded,
+                                                     plannedDownloads: update.plannedDownloads)
                             if update.inventoryComplete {
-                                status = "Syncing newest nights first…"
+                                status = update.plannedDownloads == 0
+                                    ? "No downloads queued after the scan." : "Syncing newest nights first…"
                             }
                         }
                     }
@@ -364,6 +412,10 @@ struct ContentView: View {
     @MainActor
     private func start(for action: CardAction, _ work: @escaping @MainActor () async throws -> Void) {
         guard operation == nil else { return }
+        if action == .sync {
+            report = SyncReport()
+            transferProgress = SyncTransferProgress()
+        }
         activeCardAction = action
         setStatus("Working…", for: action)
         operation = Task {
@@ -383,6 +435,8 @@ struct ContentView: View {
                 setStatus(error.localizedDescription, for: action)
             } catch let error as CardError {
                 setStatus(error.localizedDescription, for: action)
+            } catch is SyncFailure where action == .sync {
+                setStatus("Sync incomplete. Completed files were kept. Tap Start Sync to try again.", for: action)
             } catch {
                 setStatus("Could not complete the operation. Check Wi-Fi, local network access, and available storage.", for: action)
             }
