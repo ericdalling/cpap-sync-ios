@@ -20,13 +20,14 @@ public struct SyncReport: Sendable, Equatable {
     public var historicalCandidates = 0
     public var deferredHistorical = 0
     public var plannedDownloads = 0
+    public var unresolvedDownloads = 0
     public var inventoryComplete = false
     public var metadataConflicts = 0
     public var indexFailures = 0
     public var downloaded: Int { files - skipped }
     public var effectiveKBps: Double { elapsed > 0 ? Double(bytes) / elapsed / 1000 : 0 }
     public var diagnosticSummary: String {
-        "Files: \(files), downloaded: \(downloaded), skipped: \(skipped)\nBytes: \(bytes)\nElapsed: \(elapsed)s, effective KB/s: \(effectiveKBps)\nDirectories: \(directories), discovery: \(discoverySeconds)s\nDownload request time (including retries): \(downloadSeconds)s, slowest: \(slowestDownload)s\nLocal processing: \(localSeconds)s, index writes: \(indexSeconds)s\nMetadata present: \(metadataPresent), absent: \(metadataMissing)\nHistorical index: \(historicalIndexStatus)\nHistorical candidates: \(historicalCandidates), metadata conflicts: \(metadataConflicts), index failures: \(indexFailures)\nInventory complete: \(inventoryComplete), queued file downloads: \(plannedDownloads), older copies awaiting verification: \(deferredHistorical)"
+        "Files: \(files), downloaded: \(downloaded), skipped: \(skipped)\nBytes: \(bytes)\nElapsed: \(elapsed)s, effective KB/s: \(effectiveKBps)\nDirectories: \(directories), discovery: \(discoverySeconds)s\nDownload request time (including retries): \(downloadSeconds)s, slowest: \(slowestDownload)s\nLocal processing: \(localSeconds)s, index writes: \(indexSeconds)s\nMetadata present: \(metadataPresent), absent: \(metadataMissing)\nHistorical index: \(historicalIndexStatus)\nHistorical candidates: \(historicalCandidates), metadata conflicts: \(metadataConflicts), index failures: \(indexFailures)\nInventory complete: \(inventoryComplete), queued file downloads: \(plannedDownloads), older copies awaiting verification: \(deferredHistorical)\nUnresolved downloads: \(unresolvedDownloads)"
     }
     public init() {}
 }
@@ -47,9 +48,22 @@ public struct SyncOptions: Sendable {
         self.trustHistoricalMetadata = trustHistoricalMetadata
     }
 }
+struct SelectedDownloadDeadlines: Sendable {
+    var firstAttempt: Duration = .seconds(18)
+    var retryAttempt: Duration = .seconds(24)
+    var retryPass: Duration = .seconds(45)
+}
+
 public struct CardSync: Sendable {
     public let client: EZShareClient
-    public init(client: EZShareClient = EZShareClient()) { self.client = client }
+    private let selectedDeadlines: SelectedDownloadDeadlines
+    public init(client: EZShareClient = EZShareClient()) {
+        self.init(client: client, selectedDeadlines: SelectedDownloadDeadlines())
+    }
+    init(client: EZShareClient, selectedDeadlines: SelectedDownloadDeadlines) {
+        self.client = client
+        self.selectedDeadlines = selectedDeadlines
+    }
     public static func clearIndex(for root: URL) throws {
         let location = IncrementalIndex.location(for: root)
         if FileManager.default.fileExists(atPath: location.path) {
@@ -136,13 +150,32 @@ public struct CardSync: Sendable {
         var planned: [DownloadItem] = []
         var mayDeferHistory = false
 
-        func transferFiles(_ downloadItems: [DownloadItem]) async throws {
-            // Bound parallel downloads and reduce concurrency after slow requests.
+        enum DownloadPass {
+            case legacy, first, retry(until: ContinuousClock.Instant)
+        }
+        var unresolved: [DownloadItem] = []
+
+        func transferFiles(_ downloadItems: [DownloadItem], pass: DownloadPass = .legacy) async throws {
+            // The planned first pass uses independent, single-attempt workers.
+            // A transient failure gets out of the way of the rest of the queue.
             try await withThrowingTaskGroup(of: (Int, Result<Data, Error>, TimeInterval).self) { group in
                 var index = 0
                 var inFlight = 0
                 func queue() async {
-                    while inFlight < width && index < downloadItems.count {
+                    let retryPass: Bool
+                    let limit: Int
+                    if case .retry = pass { retryPass = true; limit = 1 }
+                    else { retryPass = false; limit = width }
+                    while !Task.isCancelled && inFlight < limit && index < downloadItems.count {
+                        let deadline: Duration?
+                        switch pass {
+                        case .legacy: deadline = nil
+                        case .first: deadline = selectedDeadlines.firstAttempt
+                        case .retry(let expires):
+                            let remaining = ContinuousClock.now.duration(to: expires)
+                            guard remaining > .zero else { return }
+                            deadline = min(remaining, selectedDeadlines.retryAttempt)
+                        }
                         let n = index
                         index += 1
                         inFlight += 1
@@ -153,7 +186,12 @@ public struct CardSync: Sendable {
                         group.addTask {
                             let began = ProcessInfo.processInfo.systemUptime
                             do {
-                                let data = try await client.download(item.0)
+                                let data: Data
+                                if let deadline {
+                                    data = try await client.downloadAttempt(item.0, deadline: deadline, retry: retryPass)
+                                } else {
+                                    data = try await client.download(item.0)
+                                }
                                 return (n, .success(data), ProcessInfo.processInfo.systemUptime - began)
                             } catch { return (n, .failure(error), ProcessInfo.processInfo.systemUptime - began) }
                         }
@@ -164,7 +202,7 @@ public struct CardSync: Sendable {
                     guard let result = try await group.next() else { break }
                     inFlight -= 1
                     let item = downloadItems[result.0]
-                    if result.2 > 15 { width = max(1, width / 2) }
+                    if case .legacy = pass, result.2 > 15 { width = max(1, width / 2) }
                     report.downloadSeconds += result.2
                     report.slowestDownload = max(report.slowestDownload, result.2)
                     let data: Data
@@ -172,8 +210,23 @@ public struct CardSync: Sendable {
                     case .success(let bytes):
                         data = bytes
                     case .failure(let error):
-                        group.cancelAll()
                         if error is CancellationError { throw CancellationError() }
+                        try Task.checkCancellation()
+                        if EZShareClient.isRetryable(error) {
+                            switch pass {
+                            case .first:
+                                unresolved.append(item)
+                                report.unresolvedDownloads += 1
+                            case .retry:
+                                break // retain the existing unresolved count
+                            case .legacy:
+                                throw SyncFailure(path: item.2, details: error.localizedDescription)
+                            }
+                            report.elapsed = now() - started
+                            await progress(report)
+                            await queue()
+                            continue
+                        }
                         throw SyncFailure(path: item.2, details: error.localizedDescription)
                     }
                     try Task.checkCancellation()
@@ -237,6 +290,7 @@ public struct CardSync: Sendable {
                     checkpointSelectedIndex()
                     report.files += 1
                     report.bytes += data.count
+                    if case .retry = pass { report.unresolvedDownloads -= 1 }
                     report.activeFile = item.2
                     report.elapsed = now() - started
                     await progress(report)
@@ -368,12 +422,22 @@ public struct CardSync: Sendable {
                         undated.append(item)
                     }
                 }
-                // Keep concurrency within a night. No older day starts until
-                // the newer one has finished, regardless of listing order.
+                // First attempts still run newest-day first. A stalled file
+                // does not retry ahead of first attempts for the rest.
                 for day in dated.keys.sorted(by: >) {
-                    try await transferFiles(dated[day] ?? [])
+                    try await transferFiles(dated[day] ?? [], pass: .first)
                 }
-                try await transferFiles(undated)
+                try await transferFiles(undated, pass: .first)
+                try Task.checkCancellation()
+                if !unresolved.isEmpty {
+                    let expires = ContinuousClock.now.advanced(by: selectedDeadlines.retryPass)
+                    try await transferFiles(unresolved, pass: .retry(until: expires))
+                }
+                try Task.checkCancellation()
+                if report.unresolvedDownloads > 0 {
+                    throw SyncFailure(path: "selected folder",
+                                      details: "Some files could not be downloaded. Completed files were kept.")
+                }
             }
         } catch {
             checkpointSelectedIndex(force: true)
