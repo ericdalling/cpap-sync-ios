@@ -50,7 +50,7 @@ public struct SyncOptions: Sendable {
 }
 struct SelectedDownloadDeadlines: Sendable {
     var firstAttempt: Duration = .seconds(18)
-    var retryAttempt: Duration = .seconds(24)
+    var retryAttempt: Duration = .seconds(30)
     var retryPass: Duration = .seconds(45)
 }
 
