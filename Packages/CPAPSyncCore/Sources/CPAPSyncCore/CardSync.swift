@@ -131,7 +131,8 @@ public struct CardSync: Sendable {
         var entriesSeen = 0
         var width = options.concurrentDownloads
         typealias DownloadItem = (CardEntry, URL, String, Bool)
-        let inventoryFirst = selectedFolder && options.trustHistoricalMetadata && !options.forceFullRefresh
+        let inventoryFirst = selectedFolder
+        let fastHistorical = selectedFolder && options.trustHistoricalMetadata && !options.forceFullRefresh
         var planned: [DownloadItem] = []
         var mayDeferHistory = false
 
@@ -338,7 +339,7 @@ public struct CardSync: Sendable {
                     let fingerprint = SelectedFolderIndex.sourceFingerprint(identityParts)
                     let previous = selectedIndex.sourceFingerprint
                     if selectedIndex.bind(to: fingerprint) { dirtyRecords += 1 }
-                    mayDeferHistory = inventoryFirst && fingerprint != nil && !selectedIndex.metadataConflict &&
+                    mayDeferHistory = fastHistorical && fingerprint != nil && !selectedIndex.metadataConflict &&
                         (previous == nil || previous == fingerprint)
                     if fingerprint == nil {
                         report.historicalIndexStatus = "Identification unavailable; verifying bytes"
@@ -357,7 +358,22 @@ public struct CardSync: Sendable {
                 report.activeFile = nil
                 report.elapsed = now() - started
                 await progress(report)
-                try await transferFiles(planned)
+                var dated: [Date: [DownloadItem]] = [:]
+                var undated: [DownloadItem] = []
+                for item in planned {
+                    try Task.checkCancellation()
+                    if let day = SelectedFolderIndex.recordingDay(item.2) {
+                        dated[day, default: []].append(item)
+                    } else {
+                        undated.append(item)
+                    }
+                }
+                // Keep concurrency within a night. No older day starts until
+                // the newer one has finished, regardless of listing order.
+                for day in dated.keys.sorted(by: >) {
+                    try await transferFiles(dated[day] ?? [])
+                }
+                try await transferFiles(undated)
             }
         } catch {
             checkpointSelectedIndex(force: true)

@@ -100,7 +100,7 @@ final class SelectedFolderIndexTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: wrongSize), Data([5, 6]))
             let requests = await fixture.requests()
             XCTAssertFalse(requests.contains(IndexedCardFixture.oldFile))
-            let firstBody = try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.rootSummary))
+            let firstBody = try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.latestFile))
             XCTAssertLessThan(try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.historical)), firstBody)
             XCTAssertLessThan(try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.recentDirectory)), firstBody)
 
@@ -111,6 +111,31 @@ final class SelectedFolderIndexTests: XCTestCase {
             let repeatDiff = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
             XCTAssertEqual(repeatDiff.deferredHistorical, 0)
             XCTAssertEqual(repeatDiff.skipped, 2)
+        }
+    }
+
+    func testNewerNightFinishesBeforeOlderNightStartsInBothModes() async throws {
+        for options in [fast, verify] {
+            try await withFixture { destination, cache, fixture, sync in
+                // Reverse discovery order. File stamps also do not tell us
+                // which recording date takes priority.
+                let today = DateFormatter()
+                today.calendar = Calendar(identifier: .gregorian)
+                today.locale = Locale(identifier: "en_US_POSIX")
+                today.timeZone = TimeZone(secondsFromGMT: 0)
+                today.dateFormat = "yyyyMMdd"
+                let newest = today.string(from: Date())
+                await fixture.set(IndexedCardFixture.dataLog, Data("""
+                    <pre><a href='/dir?dir=recent'>\(newest)</a><a href='/dir?dir=historical'>20210101</a></pre>
+                    """.utf8))
+                _ = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: options)
+                let requests = await fixture.requests()
+                let recent = try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.latestFile))
+                let historical = try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.oldFile))
+                XCTAssertLessThan(try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.historical)), recent)
+                XCTAssertLessThan(recent, historical)
+                XCTAssertLessThan(historical, try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.rootSummary)))
+            }
         }
     }
 

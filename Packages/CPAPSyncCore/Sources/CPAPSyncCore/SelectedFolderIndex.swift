@@ -59,24 +59,29 @@ struct SelectedFolderIndex: Codable {
         #endif
     }
 
-    /// A clock/date-folder margin protects the newest nights and timezone differences.
-    /// Restrict to dated ResMed data-log files, not root, settings or other files.
-    static func historical(_ path: String, stamp: CardStamp, now: Date = Date()) -> Bool {
+    /// Use the recording day rather than the timestamp of a later file edit.
+    static func recordingDay(_ path: String) -> Date? {
         let segments = path.split(separator: "/")
-        guard segments.count >= 3, segments[0].uppercased() == "DATALOG",
-              let last = segments.last,
-              last.lowercased().hasSuffix(".edf") || last.lowercased().hasSuffix(".crc") else { return false }
+        guard segments.count >= 3, segments[0].uppercased() == "DATALOG" else { return nil }
         let day = String(segments[1])
         guard day.count == 8, day.utf8.allSatisfy({ (48...57).contains($0) }),
               let year = Int(day.prefix(4)), let month = Int(day.dropFirst(4).prefix(2)),
-              let date = Int(day.suffix(2)), year >= 2000 else { return false }
+              let date = Int(day.suffix(2)), year >= 2000 else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         let components = DateComponents(year: year, month: month, day: date)
         guard let start = calendar.date(from: components),
               calendar.dateComponents([.year, .month, .day], from: start).year == year,
               calendar.component(.month, from: start) == month,
-              calendar.component(.day, from: start) == date else { return false }
+              calendar.component(.day, from: start) == date else { return nil }
+        return start
+    }
+
+    /// A clock/date-folder margin protects the newest nights and timezone differences.
+    static func historical(_ path: String, stamp: CardStamp, now: Date = Date()) -> Bool {
+        let file = path.lowercased()
+        guard file.hasSuffix(".edf") || file.hasSuffix(".crc"),
+              let start = recordingDay(path) else { return false }
         let cutoff = now.addingTimeInterval(-48 * 60 * 60)
         // Require the entire dated folder AND the reported mtime to be old.
         return start.addingTimeInterval(24 * 60 * 60) <= cutoff && stamp.modifiedAt <= cutoff

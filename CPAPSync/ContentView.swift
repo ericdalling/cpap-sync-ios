@@ -268,8 +268,8 @@ struct ContentView: View {
                         options: SyncOptions(trustHistoricalMetadata: useFastMode)) { update in
                         await MainActor.run {
                             report = update
-                            if useFastMode && update.inventoryComplete {
-                                status = "Downloading files from the sync plan…"
+                            if update.inventoryComplete {
+                                status = "Syncing newest nights first…"
                             }
                         }
                     }
