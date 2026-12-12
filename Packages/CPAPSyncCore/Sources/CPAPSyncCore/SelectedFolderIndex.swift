@@ -82,6 +82,17 @@ struct SelectedFolderIndex: Codable {
         return start.addingTimeInterval(24 * 60 * 60) <= cutoff && stamp.modifiedAt <= cutoff
     }
 
+    /// A copy may wait for an audit, but is not counted or saved as verified.
+    /// Missing files and known mismatches still enter the foreground work queue.
+    func canDeferUnverified(_ path: String, stamp: CardStamp?, file: URL) -> Bool {
+        guard sourceFingerprint != nil, !metadataConflict, records[path] == nil,
+              let stamp, Self.historical(path, stamp: stamp),
+              let local = LocalFileFingerprint.read(file), local.size > 0,
+              local.modified >= stamp.modifiedAt,
+              Self.exactSizeMatches(stamp, local.size) else { return false }
+        return true
+    }
+
     private static func exactSizeMatches(_ stamp: CardStamp, _ size: UInt64) -> Bool {
         // A listing ending in exact bytes can rule out a size mismatch. Rounded
         // KB/MB tokens are not proof of the byte count and are never treated as such.

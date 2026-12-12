@@ -75,7 +75,11 @@ struct ContentView: View {
                     .disabled(operation != nil)
                     Toggle("Fast historical sync", isOn: $fastHistoricalSync)
                         .disabled(operation != nil)
-                    Text("Fast mode skips previously verified older DATALOG files with matching listing metadata. Card timestamps and sizes are not content hashes. Turn off to verify every file, or after changing cards.")
+                    if report.inventoryComplete {
+                        Text("Queued after scan: \(report.plannedDownloads) · Older copies awaiting verification: \(report.deferredHistorical)")
+                            .accessibilityIdentifier("syncInventoryCounts")
+                    }
+                    Text("Fast mode skips matching indexed history and leaves older unverified copies for a separate check. Turn it off to verify every file or after changing cards.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Start Sync", action: beginSync)
                     .accessibilityIdentifier("syncButton")
@@ -251,7 +255,8 @@ struct ContentView: View {
             do {
                 try await withCardConnection(for: .sync) {
                     report = SyncReport()
-                    status = "Downloading CPAP files into the selected folder…"
+                    let useFastMode = fastHistoricalSync
+                    status = useFastMode ? "Scanning the card and selected folder…" : "Verifying files in the selected folder…"
                     await client.diagnostics.reset()
                     try Task.checkCancellation()
                     syncStarted = ProcessInfo.processInfo.systemUptime
@@ -260,12 +265,19 @@ struct ContentView: View {
                         .appendingPathComponent("SelectedFolderIndexes", isDirectory: true)
                     report = try await CardSync(client: client).sync(
                         toSelectedFolder: directory, indexDirectory: indexDirectory,
-                        options: SyncOptions(trustHistoricalMetadata: fastHistoricalSync)) { update in
-                        await MainActor.run { report = update }
+                        options: SyncOptions(trustHistoricalMetadata: useFastMode)) { update in
+                        await MainActor.run {
+                            report = update
+                            if useFastMode && update.inventoryComplete {
+                                status = "Downloading files from the sync plan…"
+                            }
+                        }
                     }
                     try Task.checkCancellation()
                 }
-                status = "Sync complete. Your files are in the selected folder."
+                status = report.deferredHistorical == 0
+                    ? "Sync complete. Your files are in the selected folder."
+                    : "Sync finished. \(report.deferredHistorical) older copies still need verification."
             } catch let error as CocoaError {
                 if [.fileNoSuchFile, .fileReadNoSuchFile, .fileReadNoPermission,
                     .fileWriteNoPermission, .fileWriteVolumeReadOnly].contains(error.code) {
