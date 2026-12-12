@@ -29,14 +29,20 @@ enum SelectedFolderStorage {
     /// A matching name alone never authorizes a skip or an overwrite of a nonfile.
     /// Read errors leave the prior copy alone; a successful write replaces atomically.
     static func update(_ file: URL, with data: Data) throws -> Bool {
+        try updateVerified(file, with: data).changed
+    }
+
+    static func updateVerified(_ file: URL, with data: Data) throws -> (changed: Bool, fingerprint: LocalFileFingerprint?) {
         try coordinatedWrite(file) { destination in
             if let type = try type(of: destination) {
                 guard type == .typeRegular else { throw CardError.unsafePath }
-                if try Data(contentsOf: destination) == data { return false }
+                if try Data(contentsOf: destination) == data {
+                    return (false, LocalFileFingerprint.read(destination))
+                }
             }
             try Task.checkCancellation()
             try data.write(to: destination, options: .atomic)
-            return true
+            return (true, LocalFileFingerprint.read(destination))
         }
     }
 

@@ -1,0 +1,220 @@
+import Foundation
+import XCTest
+@testable import CPAPSyncCore
+
+private actor IndexedCardFixture: CardTransport {
+    static let identity = "http://192.168.4.1/download?file=id"
+    static let rootSummary = "http://192.168.4.1/download?file=str"
+    static let dataLog = "http://192.168.4.1/dir?dir=datalog"
+    static let historical = "http://192.168.4.1/dir?dir=historical"
+    static let oldFile = "http://192.168.4.1/download?file=historical"
+    static let otherFile = "http://192.168.4.1/download?file=other"
+    static let unknownFile = "http://192.168.4.1/download?file=unknown"
+    static let latestFile = "http://192.168.4.1/download?file=latest"
+    static let recentDirectory = "http://192.168.4.1/dir?dir=recent"
+
+    private var responses: [String: Data] = [:]
+    private var calls: [String: Int] = [:]
+
+    init() {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd"
+        let today = formatter.string(from: Date())
+        responses = [
+            CardAddress.root.absoluteString: Data(Self.rootListing(includeIdentity: true).utf8),
+            Self.identity: Data("synthetic-device-a".utf8),
+            Self.rootSummary: Data([1, 2]),
+            Self.dataLog: Data("<pre><a href='/dir?dir=historical'>20210101</a><a href='/dir?dir=recent'>\(today)</a></pre>".utf8),
+            Self.historical: Data(Self.historicalListing().utf8),
+            Self.recentDirectory: Data("<pre>2021-1-1 12:00:00 2B <a href='/download?file=latest'>same.edf</a></pre>".utf8),
+            Self.oldFile: Data([3, 4]),
+            Self.otherFile: Data([5, 6]),
+            Self.unknownFile: Data([7, 8]),
+            Self.latestFile: Data([9, 10])
+        ]
+    }
+
+    static func rootListing(includeIdentity: Bool) -> String {
+        "<pre>" + (includeIdentity ? "<a href='/download?file=id'>Identification.tgt</a>" : "") +
+        "<a href='/download?file=str'>STR.edf</a><a href='/dir?dir=datalog'>DATALOG</a></pre>"
+    }
+
+    static func historicalListing(oldStamp: String = "2021-1-1 12:00:00 2B") -> String {
+        "<pre>\n\(oldStamp) <a href='/download?file=historical'>same.edf</a>\n" +
+        "2021-1-1 12:00:00 1KB <a href='/download?file=other'>other.edf</a>\n" +
+        "<a href='/download?file=unknown'>unknown.edf</a></pre>"
+    }
+
+    func set(_ url: String, _ data: Data?) { responses[url] = data }
+    func count(_ url: String) -> Int { calls[url, default: 0] }
+    func get(_ url: URL) async throws -> Data {
+        calls[url.absoluteString, default: 0] += 1
+        guard let data = responses[url.absoluteString] else { throw CardError.invalidListing }
+        return data
+    }
+}
+
+final class SelectedFolderIndexTests: XCTestCase {
+    private func withFixture(_ body: (URL, URL, IndexedCardFixture, CardSync) async throws -> Void) async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: base) }
+        let destination = base.appendingPathComponent("backup", isDirectory: true)
+        let cache = base.appendingPathComponent("private-index", isDirectory: true)
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        let fixture = IndexedCardFixture()
+        let sync = CardSync(client: EZShareClient(transport: fixture))
+        try await body(destination, cache, fixture, sync)
+    }
+
+    private let fast = SyncOptions(concurrentDownloads: 1, trustHistoricalMetadata: true)
+    private let verify = SyncOptions(concurrentDownloads: 1, forceFullRefresh: true, trustHistoricalMetadata: true)
+
+    func testRepeatSyncMakesNoHistoricalDownloadRequestsAndVerifiesMutableFiles() async throws {
+        try await withFixture { destination, cache, fixture, sync in
+            let initial = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(initial.changed, 6)
+            XCTAssertEqual(initial.skipped, 0)
+            let repeatReport = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(repeatReport.skipped, 2)
+            XCTAssertEqual(repeatReport.historicalCandidates, 2)
+            XCTAssertEqual(repeatReport.downloaded, 4)
+            XCTAssertEqual(repeatReport.unchanged, 6)
+            let oldCalls = await fixture.count(IndexedCardFixture.oldFile)
+            let otherCalls = await fixture.count(IndexedCardFixture.otherFile)
+            let rootCalls = await fixture.count(IndexedCardFixture.rootSummary)
+            let unknownCalls = await fixture.count(IndexedCardFixture.unknownFile)
+            let recentCalls = await fixture.count(IndexedCardFixture.latestFile)
+            XCTAssertEqual(oldCalls, 1)
+            XCTAssertEqual(otherCalls, 1)
+            XCTAssertEqual(rootCalls, 2)
+            XCTAssertEqual(unknownCalls, 2)
+            XCTAssertEqual(recentCalls, 2)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path).count, 1)
+            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: destination.path)),
+                           Set(["Identification.tgt", "STR.edf", "DATALOG"]))
+            XCTAssertFalse(repeatReport.diagnosticSummary.contains("same.edf"))
+            XCTAssertFalse(repeatReport.diagnosticSummary.contains("synthetic-device-a"))
+        }
+    }
+
+    func testChangesAndLocalMutationTriggerDownloadsWithoutTouchingOtherFiles() async throws {
+        try await withFixture { destination, cache, fixture, sync in
+            _ = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            await fixture.set(IndexedCardFixture.historical,
+                              Data(IndexedCardFixture.historicalListing(oldStamp: "2021-1-2 12:00:00 2B").utf8))
+            await fixture.set(IndexedCardFixture.oldFile, Data([20, 21]))
+            let localOther = destination.appendingPathComponent("DATALOG/20210101/other.edf")
+            try Data([42]).write(to: localOther, options: .atomic)
+            let report = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(report.skipped, 0)
+            XCTAssertEqual(report.changed, 2)
+            XCTAssertEqual(try Data(contentsOf: localOther), Data([5, 6]))
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("DATALOG/20210101/same.edf")), Data([20, 21]))
+            try FileManager.default.removeItem(at: localOther)
+            let repair = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(repair.changed, 1)
+            XCTAssertEqual(repair.skipped, 1)
+            XCTAssertEqual(try Data(contentsOf: localOther), Data([5, 6]))
+        }
+    }
+
+    func testDifferentOrMissingSourceIdentityInvalidatesSkip() async throws {
+        try await withFixture { destination, cache, fixture, sync in
+            _ = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            await fixture.set(IndexedCardFixture.identity, Data("synthetic-device-b".utf8))
+            await fixture.set(IndexedCardFixture.oldFile, Data([33, 44]))
+            let switched = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(switched.skipped, 0)
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("DATALOG/20210101/same.edf")), Data([33, 44]))
+            await fixture.set(CardAddress.root.absoluteString, Data(IndexedCardFixture.rootListing(includeIdentity: false).utf8))
+            let missing = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(missing.skipped, 0)
+            XCTAssertTrue(missing.historicalIndexStatus.contains("Identification unavailable"))
+        }
+    }
+
+    func testVerificationDetectsSameMetadataChangeAndDisablesFastPolicyForSource() async throws {
+        try await withFixture { destination, cache, fixture, sync in
+            _ = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache)
+            // Simulate rounded size/timestamp staying identical while bytes change.
+            await fixture.set(IndexedCardFixture.oldFile, Data([55, 66]))
+            let audited = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: verify)
+            XCTAssertEqual(audited.skipped, 0)
+            XCTAssertEqual(audited.metadataConflicts, 1)
+            XCTAssertEqual(audited.changed, 1)
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("DATALOG/20210101/same.edf")), Data([55, 66]))
+            let quarantined = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(quarantined.skipped, 0)
+            XCTAssertTrue(quarantined.historicalIndexStatus.contains("Metadata conflict"))
+        }
+    }
+
+    func testCorruptCacheAndDifferentDestinationAreSafeMisses() async throws {
+        try await withFixture { destination, cache, _, sync in
+            _ = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            let indexURL = try SelectedFolderIndex.location(for: destination, in: cache)
+            try Data("not-json".utf8).write(to: indexURL)
+            let rebuilt = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(rebuilt.skipped, 0)
+            let second = destination.deletingLastPathComponent().appendingPathComponent("second-backup")
+            try FileManager.default.createDirectory(at: second, withIntermediateDirectories: false)
+            let newDestination = try await sync.sync(toSelectedFolder: second, indexDirectory: cache, options: fast)
+            XCTAssertEqual(newDestination.skipped, 0)
+            XCTAssertEqual(newDestination.changed, 6)
+        }
+    }
+
+    func testMissingMetadataAndExactSizeMismatchCannotAuthorizeSkip() async throws {
+        try await withFixture { destination, cache, fixture, sync in
+            await fixture.set(IndexedCardFixture.historical,
+                              Data(IndexedCardFixture.historicalListing(oldStamp: "2021-1-1 12:00:00 9B").utf8))
+            _ = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            let repeatReport = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(repeatReport.skipped, 1)
+            let calls = await fixture.count(IndexedCardFixture.oldFile)
+            XCTAssertEqual(calls, 2)
+        }
+    }
+
+    func testInterruptedSyncCheckpointsCompletedEntries() async throws {
+        try await withFixture { destination, cache, fixture, sync in
+            await fixture.set(IndexedCardFixture.unknownFile, nil)
+            do {
+                _ = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+                XCTFail("Expected failed transfer")
+            } catch is SyncFailure {}
+            await fixture.set(IndexedCardFixture.unknownFile, Data([7, 8]))
+            let resumed = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(resumed.skipped, 2)
+            let calls = await fixture.count(IndexedCardFixture.oldFile)
+            XCTAssertEqual(calls, 1)
+        }
+    }
+
+    func testIndexWriteFailureFallsBackToByteComparison() async throws {
+        try await withFixture { destination, cache, _, sync in
+            try Data([1]).write(to: cache)
+            let report = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(report.indexFailures, 1)
+            XCTAssertEqual(report.skipped, 0)
+            XCTAssertEqual(report.changed, 6)
+        }
+    }
+
+    func testHistoricalEligibilityRequiresOldDatedEDFOrCRC() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let stamp = CardStamp(signature: "synthetic|2B", modifiedAt: now.addingTimeInterval(-10 * 86400))
+        XCTAssertTrue(SelectedFolderIndex.historical("DATALOG/20210101/test.edf", stamp: stamp, now: now))
+        XCTAssertTrue(SelectedFolderIndex.historical("DATALOG/20210101/test.crc", stamp: stamp, now: now))
+        XCTAssertFalse(SelectedFolderIndex.historical("SETTINGS/20210101/test.edf", stamp: stamp, now: now))
+        XCTAssertFalse(SelectedFolderIndex.historical("DATALOG/20210230/test.edf", stamp: stamp, now: now))
+        XCTAssertFalse(SelectedFolderIndex.historical("DATALOG/20231114/test.edf", stamp: stamp, now: now))
+        XCTAssertFalse(SelectedFolderIndex.historical("DATALOG/20210101/test.txt", stamp: stamp, now: now))
+        let current = CardStamp(signature: "synthetic|2B", modifiedAt: now)
+        XCTAssertFalse(SelectedFolderIndex.historical("DATALOG/20210101/test.edf", stamp: current, now: now))
+    }
+}
