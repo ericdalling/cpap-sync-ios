@@ -32,7 +32,7 @@ enum SelectedFolderStorage {
         try updateVerified(file, with: data).changed
     }
 
-    static func updateVerified(_ file: URL, with data: Data) throws -> (changed: Bool, fingerprint: LocalFileFingerprint?) {
+    static func updateVerified(_ file: URL, with data: Data, sourceModified: Date? = nil) throws -> (changed: Bool, fingerprint: LocalFileFingerprint?) {
         try coordinatedWrite(file) { destination in
             if let type = try type(of: destination) {
                 guard type == .typeRegular else { throw CardError.unsafePath }
@@ -42,6 +42,10 @@ enum SelectedFolderStorage {
             }
             try Task.checkCancellation()
             try data.write(to: destination, options: .atomic)
+            if let sourceModified {
+                // If a provider cannot preserve timestamps, verified bytes still stand.
+                try? FileManager.default.setAttributes([.modificationDate: sourceModified], ofItemAtPath: destination.path)
+            }
             return (true, LocalFileFingerprint.read(destination))
         }
     }

@@ -18,12 +18,15 @@ public struct SyncReport: Sendable, Equatable {
     public var slowestDownload: TimeInterval = 0
     public var historicalIndexStatus = "Not in use"
     public var historicalCandidates = 0
+    public var deferredHistorical = 0
+    public var plannedDownloads = 0
+    public var inventoryComplete = false
     public var metadataConflicts = 0
     public var indexFailures = 0
     public var downloaded: Int { files - skipped }
     public var effectiveKBps: Double { elapsed > 0 ? Double(bytes) / elapsed / 1000 : 0 }
     public var diagnosticSummary: String {
-        "Files: \(files), downloaded: \(downloaded), skipped: \(skipped)\nBytes: \(bytes)\nElapsed: \(elapsed)s, effective KB/s: \(effectiveKBps)\nDirectories: \(directories), discovery: \(discoverySeconds)s\nDownload request time (including retries): \(downloadSeconds)s, slowest: \(slowestDownload)s\nLocal processing: \(localSeconds)s, index writes: \(indexSeconds)s\nMetadata present: \(metadataPresent), absent: \(metadataMissing)\nHistorical index: \(historicalIndexStatus)\nHistorical candidates: \(historicalCandidates), metadata conflicts: \(metadataConflicts), index failures: \(indexFailures)"
+        "Files: \(files), downloaded: \(downloaded), skipped: \(skipped)\nBytes: \(bytes)\nElapsed: \(elapsed)s, effective KB/s: \(effectiveKBps)\nDirectories: \(directories), discovery: \(discoverySeconds)s\nDownload request time (including retries): \(downloadSeconds)s, slowest: \(slowestDownload)s\nLocal processing: \(localSeconds)s, index writes: \(indexSeconds)s\nMetadata present: \(metadataPresent), absent: \(metadataMissing)\nHistorical index: \(historicalIndexStatus)\nHistorical candidates: \(historicalCandidates), metadata conflicts: \(metadataConflicts), index failures: \(indexFailures)\nInventory complete: \(inventoryComplete), queued file downloads: \(plannedDownloads), older copies awaiting verification: \(deferredHistorical)"
     }
     public init() {}
 }
@@ -127,6 +130,121 @@ public struct CardSync: Sendable {
         var visited = Set<URL>()
         var entriesSeen = 0
         var width = options.concurrentDownloads
+        typealias DownloadItem = (CardEntry, URL, String, Bool)
+        let inventoryFirst = selectedFolder
+        let fastHistorical = selectedFolder && options.trustHistoricalMetadata && !options.forceFullRefresh
+        var planned: [DownloadItem] = []
+        var mayDeferHistory = false
+
+        func transferFiles(_ downloadItems: [DownloadItem]) async throws {
+            // Bound parallel downloads and reduce concurrency after slow requests.
+            try await withThrowingTaskGroup(of: (Int, Result<Data, Error>, TimeInterval).self) { group in
+                var index = 0
+                var inFlight = 0
+                func queue() async {
+                    while inFlight < width && index < downloadItems.count {
+                        let n = index
+                        index += 1
+                        inFlight += 1
+                        let item = downloadItems[n]
+                        report.activeFile = item.2
+                        report.elapsed = now() - started
+                        await progress(report)
+                        group.addTask {
+                            let began = ProcessInfo.processInfo.systemUptime
+                            do {
+                                let data = try await client.download(item.0)
+                                return (n, .success(data), ProcessInfo.processInfo.systemUptime - began)
+                            } catch { return (n, .failure(error), ProcessInfo.processInfo.systemUptime - began) }
+                        }
+                    }
+                }
+                await queue()
+                while inFlight > 0 {
+                    guard let result = try await group.next() else { break }
+                    inFlight -= 1
+                    let item = downloadItems[result.0]
+                    if result.2 > 15 { width = max(1, width / 2) }
+                    report.downloadSeconds += result.2
+                    report.slowestDownload = max(report.slowestDownload, result.2)
+                    let data: Data
+                    switch result.1 {
+                    case .success(let bytes):
+                        data = bytes
+                    case .failure(let error):
+                        group.cancelAll()
+                        if error is CancellationError { throw CancellationError() }
+                        throw SyncFailure(path: item.2, details: error.localizedDescription)
+                    }
+                    try Task.checkCancellation()
+                    let localStart = now()
+                    do {
+                        if selectedFolder {
+                            let result = try SelectedFolderStorage.updateVerified(
+                                    item.1, with: data, sourceModified: item.0.stamp?.modifiedAt)
+                            if result.changed { report.changed += 1 }
+                            else { report.unchanged += 1 }
+                            if selectedIndexURL != nil {
+                                if !item.2.contains("/") &&
+                                    SelectedFolderIndex.isIdentityFile(item.0.name) && !data.isEmpty {
+                                    identityParts[item.0.name.lowercased()] = SelectedFolderIndex.digest(data)
+                                }
+                                if item.3 && result.changed {
+                                    // A verification run detected bytes changing despite
+                                    // matching metadata. Quarantine this source heuristic.
+                                    report.metadataConflicts += 1
+                                    if !selectedIndex.metadataConflict {
+                                        selectedIndex.metadataConflict = true
+                                        dirtyRecords += 1
+                                    }
+                                    report.historicalIndexStatus = "Metadata conflict; verifying bytes"
+                                }
+                                if item.2.contains("/") &&
+                                    selectedIndex.record(item.2, stamp: item.0.stamp, local: result.fingerprint) {
+                                    dirtyRecords += 1
+                                }
+                            }
+                        } else if let old = try? Data(contentsOf: item.1), old == data {
+                            report.unchanged += 1
+                        } else {
+                            #if os(iOS)
+                            try data.write(to: item.1, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                            #else
+                            try data.write(to: item.1, options: .atomic)
+                            #endif
+                            report.changed += 1
+                        }
+                    } catch is CancellationError {
+                        group.cancelAll()
+                        throw CancellationError()
+                    } catch {
+                        group.cancelAll()
+                        throw SyncFailure(path: item.2, details: error.localizedDescription)
+                    }
+                    report.localSeconds += now() - localStart
+                    // Commit index only after the bytes are safely present. The
+                    // manifest survives cancellation and allows resuming.
+                    if !selectedFolder, let stamp = item.0.stamp {
+                        let indexStart = now()
+                        do {
+                            try incrementalIndex.record(item.2, stamp: stamp, file: item.1)
+                            try incrementalIndex.save(for: root)
+                            report.indexSeconds += now() - indexStart
+                        } catch {
+                            throw SyncFailure(path: item.2, details: "Incremental index error: " + error.localizedDescription)
+                        }
+                    }
+                    checkpointSelectedIndex()
+                    report.files += 1
+                    report.bytes += data.count
+                    report.activeFile = item.2
+                    report.elapsed = now() - started
+                    await progress(report)
+                    await queue()
+                }
+            }
+        }
+
         do {
             while let (remote, local, depth, relative) = pending.popLast() {
                 try Task.checkCancellation()
@@ -144,7 +262,7 @@ public struct CardSync: Sendable {
                 report.directories += 1
                 report.elapsed = now() - started
                 await progress(report)
-                var downloadItems: [(CardEntry, URL, String, Bool)] = []
+                var downloadItems: [DownloadItem] = []
                 var skippedInDirectory = 0
                 for entry in entries {
                     try Task.checkCancellation()
@@ -191,6 +309,10 @@ public struct CardSync: Sendable {
                                 report.elapsed = now() - started
                                 await progress(report)
                             }
+                        } else if mayDeferHistory && selectedIndexURL != nil &&
+                                    selectedIndex.canDeferUnverified(displayPath, stamp: entry.stamp, file: destination) {
+                            // An audit can check this copy; do not mark it verified.
+                            report.deferredHistorical += 1
                         } else {
                             downloadItems.append((entry, destination, displayPath, historicalCandidate))
                         }
@@ -200,116 +322,25 @@ public struct CardSync: Sendable {
                     report.elapsed = now() - started
                     await progress(report)
                 }
-                // Bound parallel downloads and reduce concurrency after slow requests.
-                try await withThrowingTaskGroup(of: (Int, Result<Data, Error>, TimeInterval).self) { group in
-                    var index = 0
-                    var inFlight = 0
-                    func queue() async {
-                        while inFlight < width && index < downloadItems.count {
-                            let n = index
-                            index += 1
-                            inFlight += 1
-                            let item = downloadItems[n]
-                            report.activeFile = item.2
-                            report.elapsed = now() - started
-                            await progress(report)
-                            group.addTask {
-                                let began = ProcessInfo.processInfo.systemUptime
-                                do {
-                                    let data = try await client.download(item.0)
-                                    return (n, .success(data), ProcessInfo.processInfo.systemUptime - began)
-                                } catch { return (n, .failure(error), ProcessInfo.processInfo.systemUptime - began) }
-                            }
-                        }
+                if inventoryFirst {
+                    // Only source identification is fetched before inventory completes.
+                    let identity = downloadItems.filter {
+                        relative.isEmpty && SelectedFolderIndex.isIdentityFile($0.0.name)
                     }
-                    await queue()
-                    while inFlight > 0 {
-                        guard let result = try await group.next() else { break }
-                        inFlight -= 1
-                        let item = downloadItems[result.0]
-                        if result.2 > 15 { width = max(1, width / 2) }
-                        report.downloadSeconds += result.2
-                        report.slowestDownload = max(report.slowestDownload, result.2)
-                        let data: Data
-                        switch result.1 {
-                        case .success(let bytes):
-                            data = bytes
-                        case .failure(let error):
-                            group.cancelAll()
-                            if error is CancellationError { throw CancellationError() }
-                            throw SyncFailure(path: item.2, details: error.localizedDescription)
-                        }
-                        try Task.checkCancellation()
-                        let localStart = now()
-                        do {
-                            if selectedFolder {
-                                let result = try SelectedFolderStorage.updateVerified(item.1, with: data)
-                                if result.changed { report.changed += 1 }
-                                else { report.unchanged += 1 }
-                                if selectedIndexURL != nil {
-                                    if relative.isEmpty &&
-                                        SelectedFolderIndex.isIdentityFile(item.0.name) && !data.isEmpty {
-                                        identityParts[item.0.name.lowercased()] = SelectedFolderIndex.digest(data)
-                                    }
-                                    if item.3 && result.changed {
-                                        // A verification run detected bytes changing despite
-                                        // matching metadata. Quarantine this source heuristic.
-                                        report.metadataConflicts += 1
-                                        if !selectedIndex.metadataConflict {
-                                            selectedIndex.metadataConflict = true
-                                            dirtyRecords += 1
-                                        }
-                                        report.historicalIndexStatus = "Metadata conflict; verifying bytes"
-                                    }
-                                    if !relative.isEmpty &&
-                                        selectedIndex.record(item.2, stamp: item.0.stamp, local: result.fingerprint) {
-                                        dirtyRecords += 1
-                                    }
-                                }
-                            } else if let old = try? Data(contentsOf: item.1), old == data {
-                                report.unchanged += 1
-                            } else {
-                                #if os(iOS)
-                                try data.write(to: item.1, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                                #else
-                                try data.write(to: item.1, options: .atomic)
-                                #endif
-                                report.changed += 1
-                            }
-                        } catch is CancellationError {
-                            group.cancelAll()
-                            throw CancellationError()
-                        } catch {
-                            group.cancelAll()
-                            throw SyncFailure(path: item.2, details: error.localizedDescription)
-                        }
-                        report.localSeconds += now() - localStart
-                        // Commit index only after the bytes are safely present. The
-                        // manifest survives cancellation and allows resuming.
-                        if !selectedFolder, let stamp = item.0.stamp {
-                            let indexStart = now()
-                            do {
-                                try incrementalIndex.record(item.2, stamp: stamp, file: item.1)
-                                try incrementalIndex.save(for: root)
-                                report.indexSeconds += now() - indexStart
-                            } catch {
-                                throw SyncFailure(path: item.2, details: "Incremental index error: " + error.localizedDescription)
-                            }
-                        }
-                        checkpointSelectedIndex()
-                        report.files += 1
-                        report.bytes += data.count
-                        report.activeFile = item.2
-                        report.elapsed = now() - started
-                        await progress(report)
-                        await queue()
-                    }
+                    try await transferFiles(identity)
+                    planned.append(contentsOf: downloadItems.filter {
+                        !relative.isEmpty || !SelectedFolderIndex.isIdentityFile($0.0.name)
+                    })
+                } else {
+                    try await transferFiles(downloadItems)
                 }
                 if selectedFolder && relative.isEmpty && selectedIndexURL != nil {
-                    // All root files (including identification) finish before nested
-                    // folders are processed, so no stale source can authorize a skip.
+                    // Identification finishes before nested files are classified.
                     let fingerprint = SelectedFolderIndex.sourceFingerprint(identityParts)
+                    let previous = selectedIndex.sourceFingerprint
                     if selectedIndex.bind(to: fingerprint) { dirtyRecords += 1 }
+                    mayDeferHistory = fastHistorical && fingerprint != nil && !selectedIndex.metadataConflict &&
+                        (previous == nil || previous == fingerprint)
                     if fingerprint == nil {
                         report.historicalIndexStatus = "Identification unavailable; verifying bytes"
                     } else if selectedIndex.metadataConflict {
@@ -320,6 +351,29 @@ public struct CardSync: Sendable {
                     }
                     checkpointSelectedIndex(force: true)
                 }
+            }
+            if inventoryFirst {
+                report.inventoryComplete = true
+                report.plannedDownloads = planned.count
+                report.activeFile = nil
+                report.elapsed = now() - started
+                await progress(report)
+                var dated: [Date: [DownloadItem]] = [:]
+                var undated: [DownloadItem] = []
+                for item in planned {
+                    try Task.checkCancellation()
+                    if let day = SelectedFolderIndex.recordingDay(item.2) {
+                        dated[day, default: []].append(item)
+                    } else {
+                        undated.append(item)
+                    }
+                }
+                // Keep concurrency within a night. No older day starts until
+                // the newer one has finished, regardless of listing order.
+                for day in dated.keys.sorted(by: >) {
+                    try await transferFiles(dated[day] ?? [])
+                }
+                try await transferFiles(undated)
             }
         } catch {
             checkpointSelectedIndex(force: true)

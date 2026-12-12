@@ -15,6 +15,7 @@ private actor IndexedCardFixture: CardTransport {
 
     private var responses: [String: Data] = [:]
     private var calls: [String: Int] = [:]
+    private var order: [String] = []
 
     init() {
         let formatter = DateFormatter()
@@ -50,7 +51,9 @@ private actor IndexedCardFixture: CardTransport {
 
     func set(_ url: String, _ data: Data?) { responses[url] = data }
     func count(_ url: String) -> Int { calls[url, default: 0] }
+    func requests() -> [String] { order }
     func get(_ url: URL) async throws -> Data {
+        order.append(url.absoluteString)
         calls[url.absoluteString, default: 0] += 1
         guard let data = responses[url.absoluteString] else { throw CardError.invalidListing }
         return data
@@ -72,6 +75,69 @@ final class SelectedFolderIndexTests: XCTestCase {
 
     private let fast = SyncOptions(concurrentDownloads: 1, trustHistoricalMetadata: true)
     private let verify = SyncOptions(concurrentDownloads: 1, forceFullRefresh: true, trustHistoricalMetadata: true)
+
+    func testPrefilledBackupPlansBeforeTransfersAndSeparatesUnverifiedCopies() async throws {
+        try await withFixture { destination, cache, fixture, sync in
+            let history = destination.appendingPathComponent("DATALOG/20210101", isDirectory: true)
+            try FileManager.default.createDirectory(at: history, withIntermediateDirectories: true)
+            let old = history.appendingPathComponent("same.edf")
+            let wrongSize = history.appendingPathComponent("other.edf")
+            try Data([3, 4]).write(to: old)
+            try Data([42]).write(to: wrongSize)
+            await fixture.set(IndexedCardFixture.historical, Data("""
+                <pre>2021-1-1 12:00:00 2B <a href='/download?file=historical'>same.edf</a>
+                2021-1-1 12:00:00 2B <a href='/download?file=other'>other.edf</a>
+                <a href='/download?file=unknown'>unknown.edf</a></pre>
+                """.utf8))
+
+            let diff = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertTrue(diff.inventoryComplete)
+            XCTAssertEqual(diff.deferredHistorical, 1)
+            XCTAssertEqual(diff.plannedDownloads, 4)
+            XCTAssertEqual(diff.skipped, 0)
+            XCTAssertEqual(diff.downloaded, 5)
+            XCTAssertEqual(try Data(contentsOf: old), Data([3, 4]))
+            XCTAssertEqual(try Data(contentsOf: wrongSize), Data([5, 6]))
+            let requests = await fixture.requests()
+            XCTAssertFalse(requests.contains(IndexedCardFixture.oldFile))
+            let firstBody = try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.latestFile))
+            XCTAssertLessThan(try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.historical)), firstBody)
+            XCTAssertLessThan(try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.recentDirectory)), firstBody)
+
+            let verification = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: verify)
+            XCTAssertEqual(verification.deferredHistorical, 0)
+            let verifiedRequests = await fixture.count(IndexedCardFixture.oldFile)
+            XCTAssertEqual(verifiedRequests, 1)
+            let repeatDiff = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(repeatDiff.deferredHistorical, 0)
+            XCTAssertEqual(repeatDiff.skipped, 2)
+        }
+    }
+
+    func testNewerNightFinishesBeforeOlderNightStartsInBothModes() async throws {
+        for options in [fast, verify] {
+            try await withFixture { destination, cache, fixture, sync in
+                // Reverse discovery order. File stamps also do not tell us
+                // which recording date takes priority.
+                let today = DateFormatter()
+                today.calendar = Calendar(identifier: .gregorian)
+                today.locale = Locale(identifier: "en_US_POSIX")
+                today.timeZone = TimeZone(secondsFromGMT: 0)
+                today.dateFormat = "yyyyMMdd"
+                let newest = today.string(from: Date())
+                await fixture.set(IndexedCardFixture.dataLog, Data("""
+                    <pre><a href='/dir?dir=recent'>\(newest)</a><a href='/dir?dir=historical'>20210101</a></pre>
+                    """.utf8))
+                _ = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: options)
+                let requests = await fixture.requests()
+                let recent = try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.latestFile))
+                let historical = try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.oldFile))
+                XCTAssertLessThan(try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.historical)), recent)
+                XCTAssertLessThan(recent, historical)
+                XCTAssertLessThan(historical, try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.rootSummary)))
+            }
+        }
+    }
 
     func testRepeatSyncMakesNoHistoricalDownloadRequestsAndVerifiesMutableFiles() async throws {
         try await withFixture { destination, cache, fixture, sync in
