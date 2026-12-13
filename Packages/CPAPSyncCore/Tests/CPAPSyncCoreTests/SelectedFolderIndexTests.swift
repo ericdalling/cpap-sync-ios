@@ -1,5 +1,8 @@
 import Foundation
 import XCTest
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 @testable import CPAPSyncCore
 
 private actor IndexedCardFixture: CardTransport {
@@ -72,7 +75,42 @@ private actor TerminalReport {
     func read() -> SyncReport { value }
 }
 
+private struct ValidatorObservationFixture: MeasuringCardTransport {
+    func get(_ url: URL) async throws -> Data { try await get(url, measurement: CardHTTPMeasurementSlot()) }
+
+    func get(_ url: URL, measurement: CardHTTPMeasurementSlot) async throws -> Data {
+        let headers: [String: String]
+        switch url.query {
+        case "file=strong": headers = ["ETag": "\"synthetic-token\"", "Last-Modified": "Mon, 01 Jan 2024 00:00:00 GMT"]
+        case "file=weak": headers = ["ETag": "W/\"synthetic-weak\""]
+        case "file=invalid": headers = ["ETag": "not-an-entity-tag"]
+        default: headers = ["ETag": "\"synthetic-directory\""]
+        }
+        guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers) else {
+            throw CardError.badResponse
+        }
+        measurement.setValidatorPresence(CardValidatorPresence(response))
+        return url.path == "/dir" ? Data("<pre></pre>".utf8) : Data([1, 2])
+    }
+}
+
 final class SelectedFolderIndexTests: XCTestCase {
+    func testOrdinaryDownloadsReportValidatorCapabilitiesWithoutValues() async throws {
+        let client = EZShareClient(transport: ValidatorObservationFixture())
+        _ = try await client.list()
+        for kind in ["strong", "weak", "invalid"] {
+            let url = try XCTUnwrap(URL(string: "http://192.168.4.1/download?file=\(kind)"))
+            _ = try await client.download(.init(name: kind, url: url, isDirectory: false))
+        }
+        let report = await client.diagnostics.summary()
+        XCTAssertTrue(report.contains("Download validators: 3 responses, strong ETag 1, weak ETag 1, Last-Modified present 1, neither 1"))
+        XCTAssertFalse(report.contains("synthetic-token"))
+        XCTAssertFalse(report.contains("Mon, 01 Jan"))
+        await client.diagnostics.reset()
+        let reset = await client.diagnostics.summary()
+        XCTAssertTrue(reset.contains("Download validators: unavailable"))
+    }
+
     private func withFixture(_ body: (URL, URL, IndexedCardFixture, CardSync) async throws -> Void) async throws {
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

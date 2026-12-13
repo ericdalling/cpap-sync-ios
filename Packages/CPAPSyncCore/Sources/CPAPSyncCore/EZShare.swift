@@ -70,14 +70,45 @@ struct CardHTTPMeasurement: Sendable {
     let responseStarted: Bool
 }
 
+// Capability observation only: no value is kept and no header authorizes a skip.
+struct CardValidatorPresence: Sendable {
+    enum Tag: Sendable, Equatable { case strong, weak, none }
+    let tag: Tag
+    let hasLastModified: Bool
+
+    init(_ response: HTTPURLResponse) {
+        let raw = response.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let weak = raw.hasPrefix("W/")
+        let opaque = weak ? raw.dropFirst(2) : raw[...]
+        let quoted = opaque.count >= 2 && opaque.first == "\"" && opaque.last == "\""
+            && !opaque.dropFirst().dropLast().contains("\"")
+        tag = quoted ? (weak ? .weak : .strong) : .none
+        let modified = response.value(forHTTPHeaderField: "Last-Modified") ?? ""
+        hasLastModified = !modified.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 final class CardHTTPMeasurementSlot: @unchecked Sendable {
     private let lock = NSLock()
     private var value: CardHTTPMeasurement?
+    private var validatorPresence: CardValidatorPresence?
 
     func set(_ measurement: CardHTTPMeasurement) {
         lock.lock()
         defer { lock.unlock() }
         value = measurement
+    }
+
+    func setValidatorPresence(_ presence: CardValidatorPresence) {
+        lock.lock()
+        defer { lock.unlock() }
+        validatorPresence = presence
+    }
+
+    func readValidatorPresence() -> CardValidatorPresence? {
+        lock.lock()
+        defer { lock.unlock() }
+        return validatorPresence
     }
 
     func read() -> CardHTTPMeasurement? {
@@ -167,6 +198,9 @@ public final class LocalCardTransport: CardTransport, @unchecked Sendable {
         guard http.statusCode == 200 else { throw CardError.httpStatus(http.statusCode) }
         if url.path == "/download",
            http.mimeType?.lowercased() == "text/html" { throw CardError.unsupportedContent }
+        if url.path == "/download" {
+            measurement.setValidatorPresence(CardValidatorPresence(http))
+        }
         return data
     }
 }
@@ -263,11 +297,17 @@ public actor NetworkDiagnostics {
     private var reused = 0
     private var beforeResponseTimeouts = 0
     private var afterResponseTimeouts = 0
+    private var validatorSamples = 0
+    private var strongTags = 0
+    private var weakTags = 0
+    private var lastModifiedHeaders = 0
+    private var noValidator = 0
     public init() {}
     public func reset() {
         durations = []; transfers = []; retries = 0; timeouts = 0; failures = 0; backoff = 0
         firstBytes = []; bodies = []; connections = 0; reused = 0
         beforeResponseTimeouts = 0; afterResponseTimeouts = 0
+        validatorSamples = 0; strongTags = 0; weakTags = 0; lastModifiedHeaders = 0; noValidator = 0
     }
     public func record(seconds: Double, bytes: Int, failed: Bool, timeout: Bool = false, download: Bool = true) {
         recordAttempt(seconds: seconds, bytes: bytes, failed: failed, timeout: timeout,
@@ -294,6 +334,14 @@ public actor NetworkDiagnostics {
         if timeout && measurement.responseStarted { afterResponseTimeouts += 1 }
         else if timeout && measurement.requestStarted { beforeResponseTimeouts += 1 }
     }
+    func recordValidatorPresence(_ presence: CardValidatorPresence) {
+        validatorSamples += 1
+        if presence.tag == .strong { strongTags += 1 }
+        if presence.tag == .weak { weakTags += 1 }
+        if presence.hasLastModified { lastModifiedHeaders += 1 }
+        if presence.tag == .none && !presence.hasLastModified { noValidator += 1 }
+    }
+
     public func retry(seconds: Double) { retries += 1; backoff += seconds }
     public func summary() -> String {
         let sorted = durations.sorted()
@@ -311,8 +359,10 @@ public actor NetworkDiagnostics {
         }
         let reuse = connections == 0 ? "Connection reuse: unavailable" : "Connection reuse: \(reused)/\(connections) observed requests"
         let timeoutPhases = "Timeout phases: \(beforeResponseTimeouts) awaiting response, \(afterResponseTimeouts) after response began, \(timeouts - beforeResponseTimeouts - afterResponseTimeouts) unknown"
+        let validators = validatorSamples == 0 ? "Download validators: unavailable"
+            : "Download validators: \(validatorSamples) responses, strong ETag \(strongTags), weak ETag \(weakTags), Last-Modified present \(lastModifiedHeaders), neither \(noValidator)"
         return String(format: "HTTP attempts: %d, failed: %d, timeouts: %d, retries: %d\nMean: %.3fs, P95: %.3fs, max: %.3fs\nScheduled backoff: %.3fs\nCompleted download bytes/window: %.2f KB/s (60s), %.2f KB/s (300s)", sorted.count, failures, timeouts, retries, mean, p95, sorted.last ?? 0, backoff, rate(60), rate(300))
-            + "\n" + [timing("TTFB (request start to first byte)", firstBytes),
+            + "\n" + [validators, timing("TTFB (request start to first byte)", firstBytes),
                         timing("Response transfer (completed)", bodies), reuse, timeoutPhases].joined(separator: "\n")
     }
 }
@@ -370,6 +420,9 @@ public struct EZShareClient: Sendable {
                 await diagnostics.recordAttempt(seconds: ProcessInfo.processInfo.systemUptime - began,
                                                 bytes: data.count, failed: false, timeout: false,
                                                 download: url.path == "/download", measurement: measurement.read())
+                if url.path == "/download", let presence = measurement.readValidatorPresence() {
+                    await diagnostics.recordValidatorPresence(presence)
+                }
                 return data
             } catch {
                 let timeout = (error as? URLError)?.code == .timedOut
