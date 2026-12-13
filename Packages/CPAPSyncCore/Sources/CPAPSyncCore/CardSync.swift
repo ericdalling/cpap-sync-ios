@@ -22,12 +22,19 @@ public struct SyncReport: Sendable, Equatable {
     public var plannedDownloads = 0
     public var unresolvedDownloads = 0
     public var inventoryComplete = false
+    var indexLoadStatus = "not used"
+    var sourceBindingStatus = "not used"
+    var noHistoricalRecord = 0
+    var remoteMetadataChanged = 0
+    var localFileUnavailable = 0
+    var localAttributesChanged = 0
+    var archiveRechecksDeferred = 0
     public var metadataConflicts = 0
     public var indexFailures = 0
     public var downloaded: Int { files - skipped }
     public var effectiveKBps: Double { elapsed > 0 ? Double(bytes) / elapsed / 1000 : 0 }
     public var diagnosticSummary: String {
-        "Files: \(files), downloaded: \(downloaded), skipped: \(skipped)\nBytes: \(bytes)\nElapsed: \(elapsed)s, effective KB/s: \(effectiveKBps)\nDirectories: \(directories), discovery: \(discoverySeconds)s\nDownload request time (including retries): \(downloadSeconds)s, slowest: \(slowestDownload)s\nLocal processing: \(localSeconds)s, index writes: \(indexSeconds)s\nMetadata present: \(metadataPresent), absent: \(metadataMissing)\nHistorical index: \(historicalIndexStatus)\nHistorical candidates: \(historicalCandidates), metadata conflicts: \(metadataConflicts), index failures: \(indexFailures)\nInventory complete: \(inventoryComplete), queued file downloads: \(plannedDownloads), older copies awaiting verification: \(deferredHistorical)\nUnresolved downloads: \(unresolvedDownloads)"
+        "Files: \(files), downloaded: \(downloaded), skipped: \(skipped)\nBytes: \(bytes)\nElapsed: \(elapsed)s, effective KB/s: \(effectiveKBps)\nDirectories: \(directories), discovery: \(discoverySeconds)s\nDownload request time (including retries): \(downloadSeconds)s, slowest: \(slowestDownload)s\nLocal processing: \(localSeconds)s, index writes: \(indexSeconds)s\nMetadata present: \(metadataPresent), absent: \(metadataMissing)\nHistorical index: \(historicalIndexStatus)\nHistorical candidates: \(historicalCandidates), metadata conflicts: \(metadataConflicts), index failures: \(indexFailures)\nInventory complete: \(inventoryComplete), queued file downloads: \(plannedDownloads), older copies awaiting verification: \(deferredHistorical)\nUnresolved downloads: \(unresolvedDownloads)\nIndex cache: \(indexLoadStatus); source binding: \(sourceBindingStatus)\nHistorical misses: no record \(noHistoricalRecord), remote metadata changed \(remoteMetadataChanged), local unavailable \(localFileUnavailable), local attributes changed \(localAttributesChanged); archive rechecks deferred \(archiveRechecksDeferred)"
     }
     public init() {}
 }
@@ -110,7 +117,9 @@ public struct CardSync: Sendable {
             let indexStart = now()
             do {
                 let url = try SelectedFolderIndex.location(for: root, in: indexDirectory)
-                selectedIndex = SelectedFolderIndex.load(at: url)
+                let (loadedIndex, loadStatus) = SelectedFolderIndex.load(at: url)
+                selectedIndex = loadedIndex
+                report.indexLoadStatus = loadStatus.rawValue
                 selectedIndexURL = url
                 report.historicalIndexStatus = "Awaiting source identification"
             } catch {
@@ -148,6 +157,10 @@ public struct CardSync: Sendable {
         let inventoryFirst = selectedFolder
         let fastHistorical = selectedFolder && options.trustHistoricalMetadata && !options.forceFullRefresh
         var planned: [DownloadItem] = []
+        var ambiguousHistory: [DownloadItem] = []
+        // Allow quick repair of small changes, but leave a large File Provider
+        // recheck to an explicit audit instead of silently fetching the archive.
+        let maxForegroundHistoryRechecks = 32
         var mayDeferHistory = false
 
         enum DownloadPass {
@@ -346,9 +359,17 @@ public struct CardSync: Sendable {
                         // size: they must always be fetched and compared.
                         if entry.stamp == nil { report.metadataMissing += 1 } else { report.metadataPresent += 1 }
                         let stableDatalog = displayPath.uppercased().hasPrefix("DATALOG/")
-                        let historicalCandidate = selectedFolder && selectedIndexURL != nil &&
-                            selectedIndex.candidate(displayPath, stamp: entry.stamp, file: destination)
-                        if historicalCandidate { report.historicalCandidates += 1 }
+                        let match: SelectedFolderIndex.Match = selectedFolder && selectedIndexURL != nil
+                            ? selectedIndex.match(displayPath, stamp: entry.stamp, file: destination) : .ineligible
+                        let historicalCandidate = match == .matched
+                        switch match {
+                        case .matched: report.historicalCandidates += 1
+                        case .noRecord: report.noHistoricalRecord += 1
+                        case .remoteChanged: report.remoteMetadataChanged += 1
+                        case .localUnavailable: report.localFileUnavailable += 1
+                        case .localChanged, .ambiguousLocal: report.localAttributesChanged += 1
+                        case .ineligible: break
+                        }
                         let skipHistorical = historicalCandidate && options.trustHistoricalMetadata && !options.forceFullRefresh
                         let skipPrivate = !selectedFolder && stableDatalog &&
                             incrementalIndex.shouldSkip(displayPath, stamp: entry.stamp, file: destination,
@@ -367,6 +388,8 @@ public struct CardSync: Sendable {
                                     selectedIndex.canDeferUnverified(displayPath, stamp: entry.stamp, file: destination) {
                             // An audit can check this copy; do not mark it verified.
                             report.deferredHistorical += 1
+                        } else if mayDeferHistory, case .ambiguousLocal = match {
+                            ambiguousHistory.append((entry, destination, displayPath, false))
                         } else {
                             downloadItems.append((entry, destination, displayPath, historicalCandidate))
                         }
@@ -392,6 +415,9 @@ public struct CardSync: Sendable {
                     // Identification finishes before nested files are classified.
                     let fingerprint = SelectedFolderIndex.sourceFingerprint(identityParts)
                     let previous = selectedIndex.sourceFingerprint
+                    if fingerprint == nil { report.sourceBindingStatus = "unavailable" }
+                    else if previous == nil { report.sourceBindingStatus = "first observation" }
+                    else { report.sourceBindingStatus = previous == fingerprint ? "matched" : "changed" }
                     if selectedIndex.bind(to: fingerprint) { dirtyRecords += 1 }
                     mayDeferHistory = fastHistorical && fingerprint != nil && !selectedIndex.metadataConflict &&
                         (previous == nil || previous == fingerprint)
@@ -407,6 +433,12 @@ public struct CardSync: Sendable {
                 }
             }
             if inventoryFirst {
+                if ambiguousHistory.count > maxForegroundHistoryRechecks {
+                    report.archiveRechecksDeferred = ambiguousHistory.count
+                    report.deferredHistorical += ambiguousHistory.count
+                } else {
+                    planned.append(contentsOf: ambiguousHistory)
+                }
                 report.inventoryComplete = true
                 report.plannedDownloads = planned.count
                 report.activeFile = nil
