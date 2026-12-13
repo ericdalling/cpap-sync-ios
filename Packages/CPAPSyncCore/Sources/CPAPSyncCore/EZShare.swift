@@ -207,6 +207,137 @@ public final class LocalCardTransport: CardTransport, @unchecked Sendable {
 
 extension LocalCardTransport: MeasuringCardTransport {}
 
+
+/// Diagnostic only. Samples one small recording, without writing or changing sync policy.
+public enum CardConditionalProbe {
+    public enum Result: String, Sendable {
+        case honored = "Conditional check: matching tag returned 304 with no file body; a different tag returned the original bytes. Observed on one recording. Sync behavior is unchanged."
+        case ignored = "Conditional check: the card sent the file even with a matching tag."
+        case changedSample = "Conditional check: the sample changed during the check. No conclusion."
+        case inconsistent = "Conditional check: the card returned inconsistent statuses or tags. Do not use them to skip files."
+        case noStrongTag = "Conditional check: the sample had no usable strong tag."
+        case noSample = "Conditional check: no small, older EDF recording found in the sampled folders."
+    }
+
+    struct Reply: Sendable {
+        let status: Int
+        let tag: String?
+        let body: Data
+    }
+
+    static let recordingLimit = 128 * 1024
+    private static let listingLimit = 96 * 1024
+    typealias Read = @Sendable (URL, String?, Int) async throws -> Reply
+
+    public static func run() async throws -> Result {
+        #if canImport(Darwin)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 5
+        configuration.timeoutIntervalForResource = 6
+        configuration.httpMaximumConnectionsPerHost = 1
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpShouldSetCookies = false
+        configuration.allowsCellularAccess = false
+        let session = URLSession(configuration: configuration, delegate: CardTaskDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        return try await run { url, tag, limit in
+            try Task.checkCancellation()
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { throw URLError(.timedOut) }
+            guard CardAddress.valid(url), tag == nil || CardAddress.valid(url, directory: false)
+            else { throw CardError.invalidLink }
+            let components = remaining.components
+            var request = URLRequest(url: url,
+                                     timeoutInterval: min(5, Double(components.seconds) + Double(components.attoseconds) / 1e18))
+            request.httpMethod = "GET"
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            request.setValue(tag, forHTTPHeaderField: "If-None-Match")
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse, http.url == url else { throw CardError.badResponse }
+            guard http.statusCode == 200 || (tag != nil && http.statusCode == 304)
+            else { throw CardError.httpStatus(http.statusCode) }
+            if http.statusCode == 200 {
+                if url.path == "/download", http.mimeType?.lowercased() == "text/html" {
+                    throw CardError.unsupportedContent
+                }
+                guard http.expectedContentLength <= Int64(limit) else { throw CardError.limitExceeded }
+            }
+            var body = Data()
+            for try await byte in bytes {
+                guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+                guard body.count < (http.statusCode == 304 ? 1 : limit) else { throw CardError.limitExceeded }
+                body.append(byte)
+            }
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+            let strongTag = CardValidatorPresence(http).tag == .strong
+                ? http.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            return Reply(status: http.statusCode, tag: strongTag, body: body)
+        }
+        #else
+        return .inconsistent
+        #endif
+    }
+
+    static func run(read: Read) async throws -> Result {
+        func list(_ url: URL) async throws -> [CardEntry] {
+            try Task.checkCancellation()
+            let reply = try await read(url, nil, listingLimit)
+            guard reply.status == 200, reply.body.count <= listingLimit,
+                  let html = String(data: reply.body, encoding: .utf8) ?? String(data: reply.body, encoding: .isoLatin1)
+            else { throw CardError.invalidListing }
+            return try DirectoryParser.parse(html, relativeTo: url)
+        }
+
+        guard let log = try await list(CardAddress.root).first(where: { $0.isDirectory && $0.name.uppercased() == "DATALOG" })
+        else { return .noSample }
+        let nights = try await list(log.url).filter { entry in
+            entry.isDirectory && (SelectedFolderIndex.recordingDay("DATALOG/" + entry.name + "/sample.edf")
+                .map { $0.addingTimeInterval(24 * 60 * 60) <= Date().addingTimeInterval(-48 * 60 * 60) } ?? false)
+        }.sorted { $0.name > $1.name }
+        for night in nights.prefix(2) {
+            guard let sample = try await list(night.url).filter({ entry in
+                !entry.isDirectory && entry.name.lowercased().hasSuffix(".edf")
+                    && entry.stamp.map { SelectedFolderIndex.historical("DATALOG/" + night.name + "/" + entry.name, stamp: $0) } == true
+            }).compactMap({ entry -> (CardEntry, Int)? in
+                guard let token = entry.stamp?.signature.split(separator: "|").last else { return nil }
+                if token.hasSuffix("KB"), let size = Double(token.dropLast(2)), size > 0, size < 100 {
+                    return (entry, Int(size * 1024))
+                }
+                guard token.hasSuffix("B"), let size = Int(token.dropLast()), size > 0, size <= recordingLimit else { return nil }
+                return (entry, size)
+            }).min(by: { $0.1 < $1.1 })?.0 else { continue }
+            return try await compare(sample.url, read: read)
+        }
+        return .noSample
+    }
+
+    static func compare(_ url: URL, read: Read) async throws -> Result {
+        guard CardAddress.valid(url, directory: false) else { throw CardError.invalidLink }
+        try Task.checkCancellation()
+        let baseline = try await read(url, nil, recordingLimit)
+        guard baseline.status == 200, !baseline.body.isEmpty, baseline.body.count <= recordingLimit
+        else { return .inconsistent }
+        guard let tag = baseline.tag else { return .noStrongTag }
+        try Task.checkCancellation()
+        let matched = try await read(url, tag, recordingLimit)
+        if matched.status == 200 {
+            guard matched.body == baseline.body else { return matched.tag == tag ? .inconsistent : .changedSample }
+            return .ignored
+        }
+        guard matched.status == 304, matched.body.isEmpty, matched.tag == nil || matched.tag == tag
+        else { return .inconsistent }
+
+        try Task.checkCancellation()
+        let different = try await read(url, "\"cpap-probe-\(UUID().uuidString)\"", recordingLimit)
+        guard different.status == 200 else { return .inconsistent }
+        guard different.body == baseline.body else { return different.tag == tag ? .inconsistent : .changedSample }
+        return different.tag == tag ? .honored : .inconsistent
+    }
+}
+
 public enum DirectoryParser {
     private static func matches(_ pattern: String, in text: String) -> [[String]] {
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }

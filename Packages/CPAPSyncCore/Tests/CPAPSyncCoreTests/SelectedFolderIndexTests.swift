@@ -94,7 +94,84 @@ private struct ValidatorObservationFixture: MeasuringCardTransport {
     }
 }
 
+
+private actor ConditionalRecordingFixture {
+    private let replies: [CardConditionalProbe.Reply]
+    private(set) var conditions: [String?] = []
+
+    init(_ replies: [CardConditionalProbe.Reply]) { self.replies = replies }
+
+    func read(_ url: URL, tag: String?, limit: Int) throws -> CardConditionalProbe.Reply {
+        // Visit DATALOG only; the fixture’s directory also offers a bigger EDF.
+        let markup: String?
+        switch url.absoluteString {
+        case CardAddress.root.absoluteString:
+            markup = "<pre><a href='/download?file=id'>Identification.tgt</a><a href='/dir?dir=log'>DATALOG</a></pre>"
+        case "http://192.168.4.1/dir?dir=log":
+            markup = "<pre><a href='/dir?dir=night'>20210101</a></pre>"
+        case "http://192.168.4.1/dir?dir=night":
+            markup = "<pre>2021-1-1 12:00:00 4MB <a href='/download?file=big'>big.edf</a>\n2021-1-1 12:00:00 2B <a href='/download?file=sample'>sample.edf</a></pre>"
+        default:
+            markup = nil
+        }
+        if let markup {
+            guard tag == nil else { throw CardError.invalidLink }
+            return .init(status: 200, tag: nil, body: Data(markup.utf8))
+        }
+        guard url.query == "file=sample", limit == CardConditionalProbe.recordingLimit,
+              conditions.count < replies.count else { throw CardError.badResponse }
+        let result = replies[conditions.count]
+        conditions.append(tag)
+        return result
+    }
+}
+
 final class SelectedFolderIndexTests: XCTestCase {
+
+    func testCardProbeChecksMatchingAndUnmatchedTagsOnSmallRecordingOnly() async throws {
+        let tag = "\"old\""
+        let file = Data([1, 2])
+        let fixture = ConditionalRecordingFixture([
+            .init(status: 200, tag: tag, body: file),
+            .init(status: 304, tag: tag, body: Data()),
+            .init(status: 200, tag: tag, body: file)
+        ])
+        let result = try await CardConditionalProbe.run { url, condition, limit in
+            try await fixture.read(url, tag: condition, limit: limit)
+        }
+        XCTAssertEqual(result, .honored)
+        let calls = await fixture.conditions
+        XCTAssertEqual(calls.count, 3)
+        XCTAssertNil(calls[0])
+        XCTAssertEqual(calls[1], tag)
+        XCTAssertNotNil(calls[2])
+        XCTAssertNotEqual(calls[2], tag)
+    }
+
+    func testCardProbeNeverPassesWhenConditionIsIgnoredOrSameSizeBytesChange() async throws {
+        let tag = "\"old\""
+        let original = CardConditionalProbe.Reply(status: 200, tag: tag, body: Data([1, 2]))
+        let match = CardConditionalProbe.Reply(status: 304, tag: tag, body: Data())
+        let cases: [([CardConditionalProbe.Reply], CardConditionalProbe.Result)] = [
+            ([original, original], .ignored),
+            ([original, match, .init(status: 200, tag: "\"new\"", body: Data([3, 4]))], .changedSample),
+            ([original, match, .init(status: 200, tag: tag, body: Data([3, 4]))], .inconsistent),
+            ([original, .init(status: 304, tag: "\"different\"", body: Data())], .inconsistent),
+            ([original, .init(status: 304, tag: tag, body: Data([9]))], .inconsistent),
+            ([.init(status: 200, tag: nil, body: original.body)], .noStrongTag)
+        ]
+        for (replies, expected) in cases {
+            let fixture = ConditionalRecordingFixture(replies)
+            let result = try await CardConditionalProbe.run { url, condition, limit in
+                try await fixture.read(url, tag: condition, limit: limit)
+            }
+            XCTAssertEqual(result, expected)
+            let observed = await fixture.conditions.count
+            XCTAssertEqual(observed, replies.count)
+        }
+    }
+
+
     func testOrdinaryDownloadsReportValidatorCapabilitiesWithoutValues() async throws {
         let client = EZShareClient(transport: ValidatorObservationFixture())
         _ = try await client.list()
