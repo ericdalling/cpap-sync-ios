@@ -45,10 +45,21 @@ struct SelectedFolderIndex: Codable {
         return privateDirectory.appendingPathComponent("v1-" + key + ".json")
     }
 
-    static func load(at url: URL) -> Self {
-        guard let bytes = try? Data(contentsOf: url),
-              let index = try? JSONDecoder().decode(Self.self, from: bytes) else { return Self() }
-        return index
+    enum LoadStatus: String {
+        case loaded, missing, unreadable, invalid
+    }
+
+    static func load(at url: URL) -> (Self, LoadStatus) {
+        let bytes: Data
+        do {
+            bytes = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return (Self(), .missing)
+        } catch {
+            return (Self(), .unreadable)
+        }
+        guard let index = try? JSONDecoder().decode(Self.self, from: bytes) else { return (Self(), .invalid) }
+        return (index, .loaded)
     }
 
     func save(at url: URL) throws {
@@ -112,13 +123,29 @@ struct SelectedFolderIndex: Codable {
         return true
     }
 
-    func candidate(_ path: String, stamp: CardStamp?, file: URL) -> Bool {
+    enum Match: Equatable {
+        case ineligible, noRecord, remoteChanged, localUnavailable, localChanged, ambiguousLocal, matched
+    }
+
+    func match(_ path: String, stamp: CardStamp?, file: URL) -> Match {
         guard sourceFingerprint != nil, !metadataConflict, let stamp,
-              Self.historical(path, stamp: stamp),
-              let old = records[path], old.remoteSignature == stamp.signature,
-              Self.exactSizeMatches(stamp, old.local.size),
-              LocalFileFingerprint.read(file) == old.local else { return false }
-        return true
+              Self.historical(path, stamp: stamp) else { return .ineligible }
+        guard let old = records[path] else { return .noRecord }
+        guard old.remoteSignature == stamp.signature,
+              Self.exactSizeMatches(stamp, old.local.size) else { return .remoteChanged }
+
+        if let current = LocalFileFingerprint.read(file) {
+            guard current != old.local else { return .matched }
+            return current.size == old.local.size && current.modified >= stamp.modifiedAt
+                ? .ambiguousLocal : .localChanged
+        }
+        // A provider may expose size and time but no stable inode. That is not
+        // a match, but may qualify for deferred verification of a large backlog.
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = (attributes[.size] as? NSNumber)?.uint64Value,
+              let modified = attributes[.modificationDate] as? Date else { return .localUnavailable }
+        return size == old.local.size && modified >= stamp.modifiedAt ? .ambiguousLocal : .localChanged
     }
 
     /// Capture only a completed, coordinated byte comparison/write. If a provider

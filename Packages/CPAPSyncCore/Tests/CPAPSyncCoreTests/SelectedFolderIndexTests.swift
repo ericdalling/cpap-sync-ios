@@ -262,6 +262,55 @@ final class SelectedFolderIndexTests: XCTestCase {
         }
     }
 
+    func testLargeProviderIdentityDriftDoesNotRedownloadArchiveAfterRelaunch() async throws {
+        try await withFixture { destination, cache, fixture, sync in
+            let count = 36
+            let names = (0..<count).map { "old-\($0).edf" }
+            func entry(_ n: Int, day: Int = 1) -> String {
+                "2021-1-\(day) 12:00:00 2B <a href='/download?file=archive-\(n)'>\(names[n])</a>"
+            }
+            func listing(changed: Bool) -> Data {
+                Data(("<pre>" + (0..<count).map { entry($0, day: changed && $0 == 0 ? 2 : 1) }
+                    .joined(separator: "\n") + "</pre>").utf8)
+            }
+            for n in 0..<count {
+                await fixture.set("http://192.168.4.1/download?file=archive-\(n)", Data([3, 4]))
+            }
+            await fixture.set(IndexedCardFixture.historical, listing(changed: false))
+            let initial = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            XCTAssertEqual(initial.changed, count + 3)
+            let history = destination.appendingPathComponent("DATALOG/20210101", isDirectory: true)
+            for name in names {
+                let file = history.appendingPathComponent(name)
+                let stamp = try XCTUnwrap(LocalFileFingerprint.read(file)?.modified)
+                // Same bytes and mtime, different inode. Do not pretend the replacement is verified.
+                try Data([3, 4]).write(to: file, options: .atomic)
+                try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+            }
+
+            await fixture.set(IndexedCardFixture.historical, listing(changed: true))
+            await fixture.set("http://192.168.4.1/download?file=archive-0", Data([5, 6]))
+            try FileManager.default.removeItem(at: history.appendingPathComponent(names[1]))
+            let baseline = await fixture.requests().count
+            let relaunched = CardSync(client: EZShareClient(transport: fixture))
+            let report = try await relaunched.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
+            let requests = Array((await fixture.requests()).dropFirst(baseline))
+            XCTAssertEqual(report.indexLoadStatus, "loaded")
+            XCTAssertEqual(report.sourceBindingStatus, "matched")
+            XCTAssertEqual(report.remoteMetadataChanged, 1)
+            XCTAssertEqual(report.localFileUnavailable, 1)
+            XCTAssertEqual(report.archiveRechecksDeferred, count - 2)
+            XCTAssertEqual(report.deferredHistorical, count - 2)
+            XCTAssertEqual(report.skipped, 0)
+            XCTAssertEqual(requests.filter { $0.contains("file=archive-") }.count, 2)
+            XCTAssertLessThan(try XCTUnwrap(requests.firstIndex(of: IndexedCardFixture.latestFile)),
+                              try XCTUnwrap(requests.firstIndex { $0.contains("file=archive-") }))
+            XCTAssertEqual(try Data(contentsOf: history.appendingPathComponent(names[0])), Data([5, 6]))
+            XCTAssertEqual(try Data(contentsOf: history.appendingPathComponent(names[1])), Data([3, 4]))
+            XCTAssertFalse(report.diagnosticSummary.contains("archive-"))
+        }
+    }
+
     func testChangesAndLocalMutationTriggerDownloadsWithoutTouchingOtherFiles() async throws {
         try await withFixture { destination, cache, fixture, sync in
             _ = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
@@ -290,6 +339,7 @@ final class SelectedFolderIndexTests: XCTestCase {
             await fixture.set(IndexedCardFixture.oldFile, Data([33, 44]))
             let switched = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
             XCTAssertEqual(switched.skipped, 0)
+            XCTAssertEqual(switched.sourceBindingStatus, "changed")
             XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("DATALOG/20210101/same.edf")), Data([33, 44]))
             await fixture.set(CardAddress.root.absoluteString, Data(IndexedCardFixture.rootListing(includeIdentity: false).utf8))
             let missing = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
@@ -321,6 +371,7 @@ final class SelectedFolderIndexTests: XCTestCase {
             try Data("not-json".utf8).write(to: indexURL)
             let rebuilt = try await sync.sync(toSelectedFolder: destination, indexDirectory: cache, options: fast)
             XCTAssertEqual(rebuilt.skipped, 0)
+            XCTAssertEqual(rebuilt.indexLoadStatus, "invalid")
             let second = destination.deletingLastPathComponent().appendingPathComponent("second-backup")
             try FileManager.default.createDirectory(at: second, withIntermediateDirectories: false)
             let newDestination = try await sync.sync(toSelectedFolder: second, indexDirectory: cache, options: fast)
