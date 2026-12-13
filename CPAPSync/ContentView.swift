@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import CPAPSyncCore
 
 struct ContentView: View {
-    private enum CardAction: Equatable { case sync, list, benchmark }
+    private enum CardAction: Equatable { case sync, list, benchmark, conditionalCheck }
 
     @State private var status = "Tap Start Sync to check the card and join its Wi-Fi if needed."
     @State private var showWiFiSettings = false
@@ -25,6 +25,8 @@ struct ContentView: View {
     @State private var benchmarkSummary = ""
     @State private var benchmarkCopied = false
     @State private var benchmarkStatus: String?
+    @State private var conditionalStatus: String?
+    @State private var conditionalReport: String?
     @State private var syncStarted: Double?
     @State private var syncClock: Double = 0
 
@@ -135,6 +137,20 @@ struct ContentView: View {
                         .textSelection(.enabled)
                 }
 
+                Section("Read-only card change check") {
+                    Text("Tests one small recording to see if the card can say it is unchanged without sending it again. It doesn’t sync or save any files.")
+                        .font(.footnote)
+                    Button("Check whether the card supports faster repeats", action: beginConditionalCheck)
+                        .disabled(operation != nil)
+                    if activeCardAction == .conditionalCheck {
+                        Button("Cancel card check") { operation?.cancel() }
+                    }
+                    if let conditionalStatus { Text(conditionalStatus).font(.footnote) }
+                    if let conditionalReport {
+                        Button("Copy card check result") { UIPasteboard.general.string = conditionalReport }
+                    }
+                }
+
                 Section("Export to SleepHQ") {
                     Text("Export a folder to On My iPhone, reconnect to your regular Wi-Fi, then choose the exported data in SleepHQ's manual upload. Upload compatibility must still be validated.")
                         .font(.footnote)
@@ -164,6 +180,7 @@ struct ContentView: View {
                 case .some(.sync): beginSync()
                 case .some(.list): beginList()
                 case .some(.benchmark): beginBenchmark()
+                case .some(.conditionalCheck): beginConditionalCheck()
                 case nil: break
                 }
             }) {
@@ -393,6 +410,23 @@ struct ContentView: View {
     }
 
     @MainActor
+    private func beginConditionalCheck() {
+        start(for: .conditionalCheck) {
+            conditionalReport = nil
+            try await withCardConnection(for: .conditionalCheck) {
+                setStatus("Checking one small recording…", for: .conditionalCheck)
+                do {
+                    conditionalReport = try await CardConditionalProbe.run().rawValue
+                } catch {
+                    try Task.checkCancellation()
+                    conditionalReport = "Conditional check: the sample could not be read within the check limits. No conclusion."
+                }
+                if let conditionalReport { setStatus(conditionalReport, for: .conditionalCheck) }
+            }
+        }
+    }
+
+    @MainActor
     private func withCardConnection(for action: CardAction, transfer: () async throws -> Void) async throws {
         try await CardWiFi.flow().run(stage: { stage in
             switch stage {
@@ -407,6 +441,7 @@ struct ContentView: View {
     private func setStatus(_ message: String, for action: CardAction) {
         status = message
         if action == .benchmark { benchmarkStatus = message }
+        if action == .conditionalCheck { conditionalStatus = message }
     }
 
     @MainActor
