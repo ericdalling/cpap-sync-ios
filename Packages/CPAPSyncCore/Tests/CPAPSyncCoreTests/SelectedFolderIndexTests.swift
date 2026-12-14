@@ -69,6 +69,51 @@ private actor IndexedCardFixture: CardTransport {
     }
 }
 
+private actor SlowCancellationCardFixture: MeasuringCardTransport {
+    private var cancellationObserved = false
+    private var bodyReleased = false
+    private var releaseBody: CheckedContinuation<Void, Never>?
+    private var observer: CheckedContinuation<Void, Never>?
+    private(set) var attempts = 0
+
+    func get(_ url: URL) async throws -> Data {
+        try await get(url, measurement: CardHTTPMeasurementSlot())
+    }
+
+    func get(_ url: URL, measurement: CardHTTPMeasurementSlot) async throws -> Data {
+        attempts += 1
+        measurement.set(.init(firstByte: 0.01, body: nil, reused: false,
+                              requestStarted: true, responseStarted: true))
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if bodyReleased { continuation.resume() } else { releaseBody = continuation }
+            }
+        } onCancel: {
+            Task { await self.observeCancellation() }
+        }
+        return Data([0xAA, 0xBB])
+    }
+
+    private func observeCancellation() {
+        cancellationObserved = true
+        observer?.resume()
+        observer = nil
+    }
+
+    func observeCancellationForCleanup() { observeCancellation() }
+
+    func waitForCancellation() async {
+        if cancellationObserved { return }
+        await withCheckedContinuation { observer = $0 }
+    }
+
+    func releaseLateBody() {
+        bodyReleased = true
+        releaseBody?.resume()
+        releaseBody = nil
+    }
+}
+
 private actor TerminalReport {
     private var value = SyncReport()
     func save(_ report: SyncReport) { value = report }
@@ -127,6 +172,40 @@ private actor ConditionalRecordingFixture {
 }
 
 final class SelectedFolderIndexTests: XCTestCase {
+
+    func testDeadlineCancelsAfterResponseStartAndRejectsLateBody() async throws {
+        let fixture = SlowCancellationCardFixture()
+        let client = EZShareClient(transport: fixture)
+        let url = try XCTUnwrap(URL(string: IndexedCardFixture.latestFile))
+        let entry = CardEntry(name: "synthetic.edf", url: url, isDirectory: false)
+        let cancellation = expectation(description: "Deadline requests transport cancellation")
+        let observer = Task {
+            await fixture.waitForCancellation()
+            guard !Task.isCancelled else { return }
+            await fixture.releaseLateBody()
+            cancellation.fulfill()
+        }
+        let attempt = Task {
+            try await client.downloadAttempt(entry, deadline: .milliseconds(30), retry: false)
+        }
+        await fulfillment(of: [cancellation], timeout: 3)
+        // Also release on failure to avoid trapping the fixture's checked continuation.
+        await fixture.releaseLateBody()
+        do {
+            _ = try await attempt.value
+            XCTFail("A payload returned after the deadline must not reach the caller")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        observer.cancel()
+        await fixture.observeCancellationForCleanup()
+        _ = await observer.result
+        let attempts = await fixture.attempts
+        XCTAssertEqual(attempts, 1)
+        let summary = await client.diagnostics.summary()
+        XCTAssertTrue(summary.contains("0 awaiting response, 1 after response began, 0 unknown"))
+    }
+
 
     func testCardProbeChecksMatchingAndUnmatchedTagsOnSmallRecordingOnly() async throws {
         let tag = "\"old\""
