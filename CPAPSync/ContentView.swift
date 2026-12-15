@@ -102,6 +102,17 @@ struct ContentView: View {
                     .disabled(operation != nil)
                 }
 
+                Section("CPAP insights") {
+                    if let destinationBookmark {
+                        NavigationLink("Nightly usage") {
+                            NightlyUsageView(bookmark: destinationBookmark)
+                        }
+                        .disabled(operation != nil)
+                    } else {
+                        Text("Choose a Files folder to preview a synced summary.")
+                    }
+                }
+
                 Section("Sync performance") {
                     Text(report.diagnosticSummary + "\n" + networkSummary)
                         .font(.system(.footnote, design: .monospaced))
@@ -476,5 +487,109 @@ struct ContentView: View {
                 setStatus("Could not complete the operation. Check Wi-Fi, local network access, and available storage.", for: action)
             }
         }
+    }
+}
+
+private struct NightlyUsageView: View {
+    let bookmark: Data
+    @State private var nights: [STRUsageReader.Night] = []
+    @State private var range = 7
+    @State private var status = "Reading your backup…"
+    @State private var exporting = false
+    @State private var document = UsageCSV(text: "")
+    private var selected: [STRUsageReader.Night] { Array(nights.suffix(range)) }
+
+    var body: some View {
+        List {
+            Section {
+                Text("Experimental ResMed preview. This shows recorded mask-on time, not time asleep. Dates are the start of the device’s noon-to-noon period.")
+                    .font(.footnote)
+                if !status.isEmpty { Text(status) }
+                if !nights.isEmpty {
+                    Picker("Latest nights in backup", selection: $range) {
+                        Text("7 nights").tag(7)
+                        Text("30 nights").tag(30)
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+            if !selected.isEmpty {
+                Section("Preview") {
+                    ForEach(Array(selected.reversed()), id: \.therapyDate) { night in
+                        HStack {
+                            Text(night.therapyDate)
+                            Spacer()
+                            Text(night.usageMinutes.map { "\($0) min" } ?? "Unavailable")
+                            if night.coverage == .partial { Text("Partial") }
+                        }
+                    }
+                }
+                Section("Export for ChatGPT") {
+                    Text("The dates, usage and coverage shown above are the full export. Saving does not send anything to ChatGPT. Attaching the file later shares a copy of sensitive health information.")
+                        .font(.footnote)
+                    Text("Example: What usage patterns do you see, and what should I ask my clinician?")
+                        .font(.footnote)
+                    Button("Save summary CSV") {
+                        let lines = selected.map { night in
+                            let minutes = night.usageMinutes.map { String($0) } ?? ""
+                            return "\(night.therapyDate),\(minutes),\(night.coverage.rawValue)\n"
+                        }
+                        document = UsageCSV(text: "therapy_date,usage_minutes,coverage_status\n" + lines.joined())
+                        exporting = true
+                    }
+                }
+            }
+        }
+        .navigationTitle("Nightly usage")
+        .task {
+            let savedBookmark = bookmark
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    let folder = try FilesSyncDestination.resolve(savedBookmark)
+                    guard folder.startAccessingSecurityScopedResource() else {
+                        throw FilesSyncDestination.AccessError.unavailable
+                    }
+                    defer { folder.stopAccessingSecurityScopedResource() }
+                    let file = folder.appendingPathComponent("STR.edf")
+                    let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                    guard values.isRegularFile == true, values.isSymbolicLink != true,
+                          let size = values.fileSize, (256...16_777_216).contains(size) else {
+                        throw STRUsageReader.ReadError.unsupported
+                    }
+                    let handle = try FileHandle(forReadingFrom: file)
+                    defer { try? handle.close() }
+                    return try STRUsageReader.read(handle.read(upToCount: 16_777_217) ?? Data())
+                }.value
+                guard !Task.isCancelled else { return }
+                nights = result
+                status = result.isEmpty ? "No nights found." : ""
+            } catch {
+                guard !Task.isCancelled else { return }
+                status = "No readable, supported STR.edf summary was found. Your backup has not changed."
+            }
+        }
+        .fileExporter(isPresented: $exporting, document: document, contentType: .commaSeparatedText,
+                      defaultFilename: "cpap-nightly-usage") { result in
+            if case .failure = result { status = "Couldn’t save the CSV. Try another Files folder." }
+        }
+    }
+}
+
+private struct UsageCSV: FileDocument {
+    static var readableContentTypes: [UTType] { [.commaSeparatedText] }
+    let text: String
+
+    init(text: String) { self.text = text }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents,
+              let text = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.text = text
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
     }
 }
