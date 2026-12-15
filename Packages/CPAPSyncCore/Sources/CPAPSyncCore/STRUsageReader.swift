@@ -87,3 +87,13 @@ public enum STRUsageReader {
         }
     }
 }
+
+public enum CSVUsageExport {
+    public static func render(_ nights: [STRUsageReader.Night]) -> String {
+        "therapy_date,usage_minutes,coverage_status\n" +
+        nights.map { night in
+            let minutes = night.usageMinutes.map { String($0) } ?? ""
+            return "\(night.therapyDate),\(minutes),\(night.coverage.rawValue)\n"
+        }.joined()
+    }
+}

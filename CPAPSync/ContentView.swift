@@ -530,11 +530,7 @@ private struct NightlyUsageView: View {
                     Text("Example: What usage patterns do you see, and what should I ask my clinician?")
                         .font(.footnote)
                     Button("Save summary CSV") {
-                        let lines = selected.map { night in
-                            let minutes = night.usageMinutes.map { String($0) } ?? ""
-                            return "\(night.therapyDate),\(minutes),\(night.coverage.rawValue)\n"
-                        }
-                        document = UsageCSV(text: "therapy_date,usage_minutes,coverage_status\n" + lines.joined())
+                        document = UsageCSV(text: CSVUsageExport.render(selected))
                         exporting = true
                     }
                 }

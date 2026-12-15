@@ -34,6 +34,8 @@ final class STRUsageReaderTests: XCTestCase {
         XCTAssertEqual(nights[0].coverage, .complete)
         XCTAssertNil(nights[1].usageMinutes)
         XCTAssertEqual(nights[1].coverage, .unavailable)
+        XCTAssertEqual(CSVUsageExport.render(nights),
+                       "therapy_date,usage_minutes,coverage_status\n2026-12-31,360,complete\n2027-01-01,,unavailable\n")
     }
 
     func testUnpairedSessionIsPartialNotEstimated() throws {
