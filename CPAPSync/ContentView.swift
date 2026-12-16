@@ -530,7 +530,7 @@ private struct NightlyUsageView: View {
                     Text("Example: What usage patterns do you see, and what should I ask my clinician?")
                         .font(.footnote)
                     Button("Save summary CSV") {
-                        document = UsageCSV(text: CSVUsageExport.render(selected))
+                        document = UsageCSV(text: CSVUsageExport.render(Array(selected.reversed())))
                         exporting = true
                     }
                 }
