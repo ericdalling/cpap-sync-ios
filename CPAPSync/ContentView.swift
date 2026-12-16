@@ -182,6 +182,21 @@ struct ContentView: View {
                     try? await Task.sleep(for: .seconds(1))
                 }
             }
+            #if DEBUG && targetEnvironment(simulator)
+            .task {
+                // Only the simulator test supplies this synthetic fixture.
+                if let encoded = ProcessInfo.processInfo.environment["CPAP_UI_TEST_STR"],
+                   let fixture = Data(base64Encoded: encoded) {
+                    let folder = URL.documentsDirectory.appendingPathComponent("Synthetic CPAP Backup", isDirectory: true)
+                    do {
+                        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                        try fixture.write(to: folder.appendingPathComponent("STR.edf"), options: .atomic)
+                    } catch {
+                        status = "Could not seed simulator fixture."
+                    }
+                }
+            }
+            #endif
             .navigationTitle("CPAP Sync")
             .sheet(isPresented: $showWiFiSettings, onDismiss: {
                 let resume = restartAfterSetup ? actionNeedingSetup : nil
@@ -565,7 +580,7 @@ private struct NightlyUsageView: View {
             }
         }
         .fileExporter(isPresented: $exporting, document: document, contentType: .commaSeparatedText,
-                      defaultFilename: "cpap-nightly-usage") { result in
+                      defaultFilename: "cpap-nightly-usage-\(range)-nights") { result in
             if case .failure = result { status = "Couldn’t save the CSV. Try another Files folder." }
         }
     }
