@@ -105,7 +105,9 @@ public enum STRUsageReader {
             }
             // Never turn a reporting-window fallback into confirmed mask usage.
             // Counters with missing or unknown units are not evidence of use or idleness.
-            guard let events, events > 0, duration == total else {
+            let pairedEdges = intervals.count * 2
+            guard let events, (incomplete ? events >= pairedEdges : events == pairedEdges),
+                  duration == total else {
                 return Night(therapyDate: date, usageMinutes: nil, coverage: .partial)
             }
             return Night(therapyDate: date, usageMinutes: total, coverage: incomplete ? .partial : .complete)
