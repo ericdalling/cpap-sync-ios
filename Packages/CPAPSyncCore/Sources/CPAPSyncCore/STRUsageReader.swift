@@ -47,6 +47,22 @@ public enum STRUsageReader {
             return n
         }
         guard counts[on] == counts[off], counts[on] <= 2880 else { throw ReadError.unsupported }
+        func integralChannel(_ index: Int, unit: String) -> Bool {
+            field(256 + 96 * signals + 8 * index, 8) == unit &&
+            Double(field(256 + 104 * signals + 8 * index, 8)) == Double(field(256 + 120 * signals + 8 * index, 8)) &&
+            Double(field(256 + 112 * signals + 8 * index, 8)) == Double(field(256 + 128 * signals + 8 * index, 8)) &&
+            Int(field(256 + 120 * signals + 8 * index, 8)) != nil &&
+            Int(field(256 + 128 * signals + 8 * index, 8)) != nil
+        }
+        guard integralChannel(on, unit: "min"), integralChannel(off, unit: "min") else { throw ReadError.unsupported }
+        func scalar(_ label: String, units: [String]) -> Int? {
+            let matches = labels.indices.filter { labels[$0] == label }
+            guard matches.count == 1, let i = matches.first, counts[i] == 1,
+                  units.contains(where: { integralChannel(i, unit: $0) }) else { return nil }
+            return i
+        }
+        let durationChannel = scalar("Duration", units: ["min"])
+        let eventsChannel = scalar("MaskEvents", units: ["", "count"])
         var offsets: [Int] = []
         var recordBytes = 0
         for count in counts { offsets.append(recordBytes); recordBytes += count * 2 }
@@ -75,13 +91,22 @@ public enum STRUsageReader {
                     incomplete = true
                 }
             }
+            let duration = durationChannel.map { minute($0, 0) }.flatMap { (0...1440).contains($0) ? $0 : nil }
+            let events = eventsChannel.map { minute($0, 0) }.flatMap { $0 >= 0 ? $0 : nil }
             guard !intervals.isEmpty else {
-                return Night(therapyDate: date, usageMinutes: nil, coverage: incomplete ? .partial : .unavailable)
+                let verifiedIdle = !incomplete && duration == 0 && events == 0
+                return Night(therapyDate: date, usageMinutes: verifiedIdle ? 0 : nil,
+                             coverage: verifiedIdle ? .complete : (incomplete || (duration ?? 0) > 0 || (events ?? 0) > 0 ? .partial : .unavailable))
             }
             var total = 0, end = 0
             for (a, b) in intervals.sorted(by: { $0.0 < $1.0 }) where b > end {
                 total += b - max(a, end)
                 end = b
+            }
+            // Never turn a reporting-window fallback into confirmed mask usage.
+            // Counters with missing or unknown units are not evidence of use or idleness.
+            guard events != 0, duration == total else {
+                return Night(therapyDate: date, usageMinutes: nil, coverage: .partial)
             }
             return Night(therapyDate: date, usageMinutes: total, coverage: incomplete ? .partial : .complete)
         }

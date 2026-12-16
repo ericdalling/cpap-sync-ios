@@ -3,19 +3,28 @@ import XCTest
 @testable import CPAPSyncCore
 
 final class STRUsageReaderTests: XCTestCase {
-    private func fixture(_ nights: [([Int16], [Int16])], date: String = "31.12.26") -> Data {
+    private func fixture(_ nights: [([Int16], [Int16])], date: String = "31.12.26", counters: [(Int16, Int16)]? = nil) -> Data {
         func pad(_ text: String, _ size: Int) -> String {
             text.padding(toLength: size, withPad: " ", startingAt: 0)
         }
+        let withCounters = counters != nil
+        let channelCount = withCounters ? 4 : 2
         let global = [("0", 8), ("", 80), ("", 80), (date, 8), ("12.00.00", 8),
-                      ("768", 8), ("", 44), (String(nights.count), 8), ("86400", 8), ("2", 4)]
-        let signals = [("Mask On", "MaskOff", 16), ("", "", 80), ("min", "min", 8),
-                       ("-1", "-1", 8), ("1440", "1440", 8), ("-1", "-1", 8),
-                       ("1440", "1440", 8), ("", "", 80), ("3", "3", 8), ("", "", 32)]
-        var data = Data((global.map { pad($0.0, $0.1) }.joined() +
-                         signals.map { pad($0.0, $0.2) + pad($0.1, $0.2) }.joined()).utf8)
-        for (on, off) in nights {
-            for value in on + off {
+                      (String(256 * (1 + channelCount)), 8), ("", 44), (String(nights.count), 8),
+                      ("86400", 8), (String(channelCount), 4)]
+        let signals: [([String], Int)] = [
+            (["Mask On", "MaskOff", "Duration", "Mask Events"], 16), (["", "", "", ""], 80),
+            (["min", "min", "min", ""], 8), (Array(repeating: "-1", count: 4), 8),
+            (Array(repeating: "1440", count: 4), 8), (Array(repeating: "-1", count: 4), 8),
+            (Array(repeating: "1440", count: 4), 8), (["", "", "", ""], 80),
+            (["3", "3", "1", "1"], 8), (["", "", "", ""], 32)
+        ]
+        var data = Data((global.map { pad($0.0, $0.1) }.joined() + signals.map { field in
+            field.0.prefix(channelCount).map { pad($0, field.1) }.joined()
+        }.joined()).utf8)
+        for (index, night) in nights.enumerated() {
+            let extra = counters.map { [$0[index].0, $0[index].1] } ?? []
+            for value in night.0 + night.1 + extra {
                 let bits = UInt16(bitPattern: value)
                 data.append(UInt8(truncatingIfNeeded: bits))
                 data.append(UInt8(bits >> 8))
@@ -28,7 +37,7 @@ final class STRUsageReaderTests: XCTestCase {
         let nights = try STRUsageReader.read(fixture([
             ([600, 780, 900], [720, 1020, 1000]),
             ([-1, -1, -1], [-1, -1, -1])
-        ]))
+        ], counters: [(360, 6), (-1, -1)]))
         XCTAssertEqual(nights.map { $0.therapyDate }, ["2026-12-31", "2027-01-01"])
         XCTAssertEqual(nights[0].usageMinutes, 360)
         XCTAssertEqual(nights[0].coverage, .complete)
@@ -39,9 +48,21 @@ final class STRUsageReaderTests: XCTestCase {
     }
 
     func testUnpairedSessionIsPartialNotEstimated() throws {
-        let nights = try STRUsageReader.read(fixture([([0, 1390, -1], [60, -1, -1])]))
+        let nights = try STRUsageReader.read(fixture([([0, 1390, -1], [60, -1, -1])], counters: [(60, 3)]))
         XCTAssertEqual(nights[0].usageMinutes, 60)
         XCTAssertEqual(nights[0].coverage, .partial)
+    }
+
+    func testIdleCounterConflictDoesNotExportPhantomUsage() throws {
+        let samePair: ([Int16], [Int16]) = ([0, -1, -1], [1436, -1, -1])
+        let idle: ([Int16], [Int16]) = ([-1, -1, -1], [-1, -1, -1])
+        let rows = try STRUsageReader.read(fixture([samePair, samePair, idle, idle],
+                                                  counters: [(0, 0), (1436, 2), (0, 0), (-1, -1)]))
+        XCTAssertEqual(rows.map(\.usageMinutes), [nil, 1436, 0, nil])
+        XCTAssertEqual(rows.map(\.coverage), [.partial, .complete, .complete, .unavailable])
+        let missingCounters = try STRUsageReader.read(fixture([samePair]))
+        XCTAssertNil(missingCounters.first?.usageMinutes)
+        XCTAssertEqual(missingCounters.first?.coverage, .partial)
     }
 
     func testRejectsTruncatedDataAndInvalidDate() {
