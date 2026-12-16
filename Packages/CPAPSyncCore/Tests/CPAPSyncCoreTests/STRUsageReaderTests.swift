@@ -3,7 +3,7 @@ import XCTest
 @testable import CPAPSyncCore
 
 final class STRUsageReaderTests: XCTestCase {
-    private func fixture(_ nights: [([Int16], [Int16])], date: String = "31.12.26", counters: [(Int16, Int16)]? = nil) -> Data {
+    private func fixture(_ nights: [([Int16], [Int16])], date: String = "31.12.26", counters: [(Int16, Int16)]? = nil, units: [String] = ["min", "min", "min", ""]) -> Data {
         func pad(_ text: String, _ size: Int) -> String {
             text.padding(toLength: size, withPad: " ", startingAt: 0)
         }
@@ -14,7 +14,7 @@ final class STRUsageReaderTests: XCTestCase {
                       ("86400", 8), (String(channelCount), 4)]
         let signals: [([String], Int)] = [
             (["Mask On", "MaskOff", "Duration", "Mask Events"], 16), (["", "", "", ""], 80),
-            (["min", "min", "min", ""], 8), (Array(repeating: "-1", count: 4), 8),
+            (units, 8), (Array(repeating: "-1", count: 4), 8),
             (Array(repeating: "1440", count: 4), 8), (Array(repeating: "-1", count: 4), 8),
             (Array(repeating: "1440", count: 4), 8), (["", "", "", ""], 80),
             (["3", "3", "1", "1"], 8), (["", "", "", ""], 32)
@@ -69,6 +69,19 @@ final class STRUsageReaderTests: XCTestCase {
         let missingCounters = try STRUsageReader.read(fixture([samePair]))
         XCTAssertNil(missingCounters.first?.usageMinutes)
         XCTAssertEqual(missingCounters.first?.coverage, .partial)
+    }
+
+    func testAirSense11MinuteSpellingAndZeroPadding() throws {
+        // HMS CPAPDash parser’s synthetic cardStr test models the machine-recorded
+        // header and stores two sessions (600–700, 800–1000) with zero padding.
+        let sample = fixture([([600, 800, 0], [700, 1000, 0])],
+                             counters: [(300, 4)], units: ["MINUTES", "MINUTES", "min.", ""])
+        let rows = try STRUsageReader.read(sample)
+        XCTAssertEqual(rows.first?.usageMinutes, 300)
+        XCTAssertEqual(rows.first?.coverage, .complete)
+        let badUnit = fixture([([600, 800, 0], [700, 1000, 0])],
+                              counters: [(300, 4)], units: ["seconds", "MINUTES", "min.", ""])
+        XCTAssertThrowsError(try STRUsageReader.read(badUnit))
     }
 
     func testRejectsTruncatedDataAndInvalidDate() {

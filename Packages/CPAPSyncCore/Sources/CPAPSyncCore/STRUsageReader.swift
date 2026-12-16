@@ -48,20 +48,23 @@ public enum STRUsageReader {
         }
         guard counts[on] == counts[off], counts[on] <= 2880 else { throw ReadError.unsupported }
         func integralChannel(_ index: Int, unit: String) -> Bool {
-            field(256 + 96 * signals + 8 * index, 8) == unit &&
+            field(256 + 96 * signals + 8 * index, 8).lowercased() == unit &&
             Double(field(256 + 104 * signals + 8 * index, 8)) == Double(field(256 + 120 * signals + 8 * index, 8)) &&
             Double(field(256 + 112 * signals + 8 * index, 8)) == Double(field(256 + 128 * signals + 8 * index, 8)) &&
             Int(field(256 + 120 * signals + 8 * index, 8)) != nil &&
             Int(field(256 + 128 * signals + 8 * index, 8)) != nil
         }
-        guard integralChannel(on, unit: "min"), integralChannel(off, unit: "min") else { throw ReadError.unsupported }
+        // AirSense 11 uses MINUTES for mask offsets and min. for Duration.
+        let minuteUnits = ["min", "min.", "minutes"]
+        guard minuteUnits.contains(where: { integralChannel(on, unit: $0) }),
+              minuteUnits.contains(where: { integralChannel(off, unit: $0) }) else { throw ReadError.unsupported }
         func scalar(_ label: String, units: [String]) -> Int? {
             let matches = labels.indices.filter { labels[$0] == label }
             guard matches.count == 1, let i = matches.first, counts[i] == 1,
                   units.contains(where: { integralChannel(i, unit: $0) }) else { return nil }
             return i
         }
-        let durationChannel = scalar("Duration", units: ["min"])
+        let durationChannel = scalar("Duration", units: minuteUnits)
         let eventsChannel = scalar("MaskEvents", units: ["", "count"])
         var offsets: [Int] = []
         var recordBytes = 0
@@ -84,7 +87,7 @@ public enum STRUsageReader {
             var incomplete = false
             for i in 0..<counts[on] {
                 let a = minute(on, i), b = minute(off, i)
-                if a == -1 && b == -1 { continue }
+                if (a == -1 && b == -1) || (a == 0 && b == 0) { continue }
                 if a >= 0 && b > a && b <= 1440 {
                     intervals.append((a, b))
                 } else {
