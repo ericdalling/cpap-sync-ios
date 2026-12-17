@@ -57,9 +57,15 @@ jobs:
           xcodebuild -project CPAPSync.xcodeproj -target CPAPSync -configuration Release -showBuildSettings -json | python3 -c 'import json,sys; targets=json.load(sys.stdin); app=next(t for t in targets if t["target"]=="CPAPSync"); assert app["buildSettings"]["TARGETED_DEVICE_FAMILY"] in ("1,2","1 2"), app["buildSettings"]["TARGETED_DEVICE_FAMILY"]'
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" CPAPSync/GeneratedInfo.plist | grep -Fq '$(MARKETING_VERSION)'
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" CPAPSync/GeneratedInfo.plist | grep -Fq '$(CURRENT_PROJECT_VERSION)'
-      - name: Test
-        timeout-minutes: 25
-        run: bash scripts/test-ios.sh
+      - name: Boot iPhone simulator
+        timeout-minutes: 6
+        run: bash scripts/test-ios.sh boot
+      - name: Build iPhone simulator tests
+        timeout-minutes: 8
+        run: bash scripts/test-ios.sh build
+      - name: Run iPhone simulator tests (including Files export)
+        timeout-minutes: 17
+        run: bash scripts/test-ios.sh run
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -68,6 +74,8 @@ jobs:
           path: |
             build/Tests.xcresult
             build/test.log
+            build/simulator-boot.log
+            build/test-build.log
           if-no-files-found: warn
           retention-days: 7
       - name: Package unsigned device build

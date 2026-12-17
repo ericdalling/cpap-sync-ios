@@ -14,6 +14,15 @@ if [[ -z "$destination" ]]; then
   xcrun simctl list devices available >&2
   exit 1
 fi
+mode="${1:-all}"
+case "$mode" in
+  boot|build|run|all) ;;
+  *) echo "Usage: $0 [boot|build|run|all]" >&2; exit 2 ;;
+esac
+if [[ "$mode" == boot || "$mode" == all ]]; then
+  xcrun simctl bootstatus "$destination" -b 2>&1 | tee build/simulator-boot.log
+fi
+if [[ "$mode" == build || "$mode" == all ]]; then
 # Expose only the debug simulator app's Documents folder to the real Files picker.
 plist=CPAPSync/GeneratedInfo.plist
 cp "$plist" build/Info.before-files-test.plist
@@ -22,6 +31,15 @@ trap 'cp build/Info.before-files-test.plist "$plist"' EXIT
 /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$plist"
 xcodebuild -project CPAPSync.xcodeproj -scheme CPAPSync \
   -destination "platform=iOS Simulator,id=$destination" \
+  -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO \
+  ${version_args[@]+"${version_args[@]}"} build-for-testing 2>&1 | tee build/test-build.log
+cp build/Info.before-files-test.plist "$plist"
+trap - EXIT
+fi
+if [[ "$mode" == run || "$mode" == all ]]; then
+xcodebuild -project CPAPSync.xcodeproj -scheme CPAPSync \
+  -destination "platform=iOS Simulator,id=$destination" \
   -derivedDataPath build/DerivedData -resultBundlePath build/Tests.xcresult \
   -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 240 \
-  CODE_SIGNING_ALLOWED=NO ${version_args[@]+"${version_args[@]}"} test | tee build/test.log
+  CODE_SIGNING_ALLOWED=NO ${version_args[@]+"${version_args[@]}"} test-without-building 2>&1 | tee build/test.log
+fi
