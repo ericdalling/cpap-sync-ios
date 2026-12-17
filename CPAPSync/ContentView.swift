@@ -191,6 +191,12 @@ struct ContentView: View {
                     do {
                         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                         try fixture.write(to: folder.appendingPathComponent("STR.edf"), options: .atomic)
+                        guard Bundle.main.object(forInfoDictionaryKey: "UIFileSharingEnabled") as? Bool == true,
+                              Bundle.main.object(forInfoDictionaryKey: "LSSupportsOpeningDocumentsInPlace") as? Bool == true else {
+                            status = "Simulator fixture exists but Files sharing is not enabled."
+                            return
+                        }
+                        status = "Simulator fixture ready."
                     } catch {
                         status = "Could not seed simulator fixture."
                     }

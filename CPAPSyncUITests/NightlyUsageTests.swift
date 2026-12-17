@@ -7,6 +7,7 @@ final class NightlyUsageTests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["CPAP_UI_TEST_STR"] = fixture
         app.launch()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label == %@", "Simulator fixture ready.")).firstMatch.waitForExistence(timeout: 12), app.debugDescription)
         let first = app.buttons["Choose Files folder"]
         let change = app.buttons["Change Files folder"]
         for _ in 0..<7 {
@@ -41,30 +42,43 @@ final class NightlyUsageTests: XCTestCase {
     }
 
     private func openFixtureFolder(_ app: XCUIApplication) throws {
-        // Files may restore a previous location. Walk back to the Browse root
-        // only as far as necessary; never depend on a sleep or screen coordinates.
-        if app.navigationBars["Synthetic CPAP Backup"].exists { return }
-        for _ in 0..<5 {
-            let folder = app.staticTexts["Synthetic CPAP Backup"]
-            if folder.isHittable { folder.tap(); return }
-            let container = app.staticTexts["CPAP Sync"]
-            if container.isHittable { container.tap(); continue }
-            let local = app.staticTexts["On My iPhone"]
-            if local.isHittable { local.tap(); continue }
-            let back = app.navigationBars.buttons.element(boundBy: 0)
-            if back.isHittable && !["Open", "Save", "Cancel", "Close"].contains(back.label) {
-                back.tap()
-            } else {
-                let browse = app.buttons["Browse"]
-                if browse.isHittable { browse.tap() }
+        // Files may open on Recents, Browse, or the last chosen folder.
+        // Restrict folder matches to collection content rather than tapping a
+        // similarly named navigation title (not a location).
+        func item(_ prefix: String) -> XCUIElement? {
+            let match = NSPredicate(format: "label BEGINSWITH[c] %@", prefix)
+            for kind in [XCUIElement.ElementType.cell, .button, .staticText, .other] {
+                let elements = app.collectionViews.descendants(matching: kind).matching(match)
+                for element in elements.allElementsBoundByIndex where element.isHittable {
+                    return element
+                }
             }
+            return nil
         }
-        let folder = app.staticTexts["Synthetic CPAP Backup"]
-        guard folder.waitForExistence(timeout: 8), folder.isHittable else {
-            XCTFail("Could not locate the synthetic backup in On My iPhone.")
-            throw CocoaError(.fileNoSuchFile)
+        for _ in 0..<8 {
+            if app.navigationBars["Synthetic CPAP Backup"].exists { return }
+            if let folder = item("Synthetic CPAP Backup") { folder.tap(); return }
+            if let container = item("CPAP Sync") { container.tap(); continue }
+            if let location = item("On My iPhone") {
+                location.tap()
+                continue
+            }
+            let back = app.buttons["DOC.navBarButton.backInHistory"]
+            if back.exists && back.isHittable { back.tap(); continue }
+            let browse = app.buttons["Browse"]
+            if browse.exists && browse.isHittable { browse.tap(); continue }
+            if let location = app.cells.containing(.staticText, identifier: "On My iPhone").allElementsBoundByIndex.first(where: { $0.isHittable }) {
+                location.tap()
+                continue
+            }
+            break
         }
-        folder.tap()
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Files picker at fixture discovery failure"
+        shot.lifetime = .keepAlways
+        add(shot)
+        XCTFail("Could not locate synthetic Files backup. Picker hierarchy: \(app.debugDescription)")
+        throw CocoaError(.fileNoSuchFile)
     }
 
     private func save(_ app: XCUIApplication) throws {

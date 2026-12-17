@@ -23,6 +23,7 @@ trap 'cp build/Info.before-files-test.plist "$plist"' EXIT
 xcodebuild -project CPAPSync.xcodeproj -scheme CPAPSync \
   -destination "platform=iOS Simulator,id=$destination" \
   -derivedDataPath build/DerivedData -resultBundlePath build/Tests.xcresult \
+  -parallel-testing-enabled NO \
   CODE_SIGNING_ALLOWED=NO ${version_args[@]+"${version_args[@]}"} test | tee build/test.log
 
 container="$(xcrun simctl get_app_container "$destination" com.ericdalling.cpapsync data)"
