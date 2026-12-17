@@ -17,6 +17,9 @@ final class NightlyUsageTests: XCTestCase {
         let choose = first.isHittable ? first : change
         XCTAssertTrue(choose.isHittable)
         choose.tap()
+        let picker = app.buttons.matching(NSPredicate(format:
+            "identifier BEGINSWITH %@ OR label IN %@", "DOC.", ["Browse", "Cancel", "Open"])).firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 30), "The system Files picker did not appear.")
         try openFixtureFolder(app)
         let opener = app.buttons["Open"]
         XCTAssertTrue(opener.waitForExistence(timeout: 8))
@@ -47,15 +50,18 @@ final class NightlyUsageTests: XCTestCase {
         // similarly named navigation title (not a location).
         func item(_ prefix: String) -> XCUIElement? {
             let match = NSPredicate(format: "label BEGINSWITH[c] %@", prefix)
-            for kind in [XCUIElement.ElementType.cell, .button, .staticText, .other] {
-                let elements = app.collectionViews.descendants(matching: kind).matching(match)
-                for element in elements.allElementsBoundByIndex where element.isHittable {
-                    return element
+            let types: [XCUIElement.ElementType] = [.cell, .button, .staticText, .other]
+            for kind in types {
+                for root in [app.collectionViews, app.tables] {
+                    let elements = root.descendants(matching: kind).matching(match)
+                    for element in elements.allElementsBoundByIndex where element.isHittable {
+                        return element
+                    }
                 }
             }
             return nil
         }
-        for _ in 0..<8 {
+        for _ in 0..<10 {
             if app.navigationBars["Synthetic CPAP Backup"].exists { return }
             if let folder = item("Synthetic CPAP Backup") { folder.tap(); return }
             if let container = item("CPAP Sync") { container.tap(); continue }
@@ -63,15 +69,15 @@ final class NightlyUsageTests: XCTestCase {
                 location.tap()
                 continue
             }
-            let back = app.buttons["DOC.navBarButton.backInHistory"]
-            if back.exists && back.isHittable { back.tap(); continue }
-            let browse = app.buttons["Browse"]
-            if browse.exists && browse.isHittable { browse.tap(); continue }
             if let location = app.cells.containing(.staticText, identifier: "On My iPhone").allElementsBoundByIndex.first(where: { $0.isHittable }) {
                 location.tap()
                 continue
             }
-            break
+            let back = app.buttons["DOC.navBarButton.backInHistory"]
+            if back.exists && back.isHittable { back.tap(); continue }
+            let browse = app.buttons["Browse"]
+            if browse.exists && browse.isHittable { browse.tap(); continue }
+            _ = app.staticTexts["Synthetic CPAP Backup"].waitForExistence(timeout: 2)
         }
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "Files picker at fixture discovery failure"
