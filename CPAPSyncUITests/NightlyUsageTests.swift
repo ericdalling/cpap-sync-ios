@@ -33,7 +33,7 @@ final class NightlyUsageTests: XCTestCase {
         nightly.tap()
         XCTAssertTrue(app.staticTexts["2027-02-01"].waitForExistence(timeout: 12))
         XCTAssertTrue(app.staticTexts["123 min"].exists)
-        try save(app)
+        try save(app, count: 7)
         let month = app.buttons["30 nights"]
         for _ in 0..<24 {
             if month.isHittable { break }
@@ -41,7 +41,7 @@ final class NightlyUsageTests: XCTestCase {
         }
         XCTAssertTrue(month.isHittable)
         month.tap()
-        try save(app)
+        try save(app, count: 30)
     }
 
     private func openFixtureFolder(_ app: XCUIApplication) throws {
@@ -87,7 +87,7 @@ final class NightlyUsageTests: XCTestCase {
         throw CocoaError(.fileNoSuchFile)
     }
 
-    private func save(_ app: XCUIApplication) throws {
+    private func save(_ app: XCUIApplication, count: Int) throws {
         let export = app.buttons["Save summary CSV"]
         for _ in 0..<28 {
             if export.isHittable { break }
@@ -102,5 +102,33 @@ final class NightlyUsageTests: XCTestCase {
         let replace = app.buttons["Replace"]
         if replace.waitForExistence(timeout: 2) { replace.tap() }
         XCTAssertTrue(app.navigationBars["Nightly usage"].waitForExistence(timeout: 8))
+        // This is the actual file reopened from the selected Files directory.
+        // Compare its bytes here, independently of the Swift reader and renderer.
+        let readback = app.staticTexts["simulatorCSVReadback"]
+        for _ in 0..<25 {
+            if readback.exists { break }
+            app.swipeDown()
+        }
+        let filled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value != %@", ""), object: readback)
+        XCTAssertEqual(XCTWaiter.wait(for: [filled], timeout: 12), .completed)
+        let verified = try XCTUnwrap(readback.value as? String)
+        let bytes = try XCTUnwrap(Data(base64Encoded: verified), verified)
+        XCTAssertEqual(bytes, Data(expectedCSV(count).utf8))
+        print("Reopened Files export: \(count) dates, values, coverage and order match synthetic source.")
+    }
+    private func expectedCSV(_ count: Int) -> String {
+        let records = (0..<32).reversed().prefix(count).map { day -> String in
+            let date = day == 31 ? "2027-02-01" : String(format: "2027-01-%02d", day + 1)
+            let result: (String, String)
+            switch day {
+            case 2: result = ("0", "complete")
+            case 3: result = ("", "partial")
+            case 4: result = ("60", "complete")
+            case 5: result = ("30", "complete")
+            default: result = (String(92 + day), "complete")
+            }
+            return "\(date),\(result.0),\(result.1)\n"
+        }
+        return "therapy_date,usage_minutes,coverage_status\n" + records.joined()
     }
 }

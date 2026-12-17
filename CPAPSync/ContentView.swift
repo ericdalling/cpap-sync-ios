@@ -518,11 +518,21 @@ private struct NightlyUsageView: View {
     @State private var status = "Reading your backup…"
     @State private var exporting = false
     @State private var document = UsageCSV(text: "")
+    #if DEBUG && targetEnvironment(simulator)
+    @State private var simulatorReadback = ""
+    #endif
     private var selected: [STRUsageReader.Night] { Array(nights.suffix(range)) }
 
     var body: some View {
         List {
             Section {
+                #if DEBUG && targetEnvironment(simulator)
+                if ProcessInfo.processInfo.environment["CPAP_UI_TEST_STR"] != nil {
+                    Text("Simulator CSV readback")
+                        .accessibilityIdentifier("simulatorCSVReadback")
+                        .accessibilityValue(Text(simulatorReadback))
+                }
+                #endif
                 Text("Experimental ResMed preview. This shows recorded mask-on time, not time asleep. Dates are the start of the device’s noon-to-noon period.")
                     .font(.footnote)
                 if !status.isEmpty { Text(status) }
@@ -552,6 +562,9 @@ private struct NightlyUsageView: View {
                         .font(.footnote)
                     Button("Save summary CSV") {
                         document = UsageCSV(text: CSVUsageExport.render(Array(selected.reversed())))
+                        #if DEBUG && targetEnvironment(simulator)
+                        simulatorReadback = ""
+                        #endif
                         exporting = true
                     }
                 }
@@ -588,6 +601,28 @@ private struct NightlyUsageView: View {
         .fileExporter(isPresented: $exporting, document: document, contentType: .commaSeparatedText,
                       defaultFilename: "cpap-nightly-usage-\(range)-nights") { result in
             if case .failure = result { status = "Couldn’t save the CSV. Try another Files folder." }
+            #if DEBUG && targetEnvironment(simulator)
+            // Test-only: reopen the persisted file under the originally picked Files bookmark.
+            // Do not read the in-memory document, a temporary file, or the synthetic fixture.
+            if ProcessInfo.processInfo.environment["CPAP_UI_TEST_STR"] != nil, case let .success(savedURL) = result {
+                do {
+                    let expectedName = "cpap-nightly-usage-\(range)-nights.csv"
+                    guard savedURL.lastPathComponent == expectedName else {
+                        throw CocoaError(.fileReadUnknown)
+                    }
+                    let folder = try FilesSyncDestination.resolve(bookmark)
+                    guard folder.startAccessingSecurityScopedResource() else {
+                        throw FilesSyncDestination.AccessError.unavailable
+                    }
+                    defer { folder.stopAccessingSecurityScopedResource() }
+                    let saved = folder.appendingPathComponent(expectedName, isDirectory: false)
+                    let bytes = try Data(contentsOf: saved, options: .uncached)
+                    simulatorReadback = bytes.base64EncodedString()
+                } catch {
+                    simulatorReadback = "Readback failed: \(error.localizedDescription)"
+                }
+            }
+            #endif
         }
     }
 }

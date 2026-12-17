@@ -58,6 +58,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" CPAPSync/GeneratedInfo.plist | grep -Fq '$(MARKETING_VERSION)'
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" CPAPSync/GeneratedInfo.plist | grep -Fq '$(CURRENT_PROJECT_VERSION)'
       - name: Test
+        timeout-minutes: 25
         run: bash scripts/test-ios.sh
       - name: Upload test evidence
         if: always()
