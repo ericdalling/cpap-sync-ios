@@ -49,9 +49,38 @@ if [[ "$mode" == boot || "$mode" == all ]]; then
   xcrun simctl bootstatus "$destination" -b 2>&1 | tee build/simulator-boot.log
 fi
 if [[ "$mode" == run || "$mode" == all ]]; then
-  xcodebuild -project CPAPSync.xcodeproj -scheme CPAPSync \
+  python3 - xcodebuild -project CPAPSync.xcodeproj -scheme CPAPSync \
     -destination "platform=iOS Simulator,id=$destination" \
     -derivedDataPath build/DerivedData -resultBundlePath build/Tests.xcresult \
+    -parallel-testing-enabled NO \
     -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 240 \
-    CODE_SIGNING_ALLOWED=NO ${version_args[@]+"${version_args[@]}"} test-without-building 2>&1 | tee build/test.log
+    CODE_SIGNING_ALLOWED=NO ${version_args[@]+"${version_args[@]}"} test-without-building 2>&1 <<'PY' | tee build/test.log
+import os
+import signal
+import subprocess
+import sys
+
+# GitHub's job timeout previously canceled the entire job before evidence
+# could upload. Fail inside the run step, including on an XCTest startup hang
+# before XCTest's own per-test deadline has begun.
+print("Starting XCTest on the booted simulator without cloning", flush=True)
+test = subprocess.Popen(sys.argv[1:], start_new_session=True)
+try:
+    result = test.wait(timeout=480)
+except subprocess.TimeoutExpired:
+    print("XCTest exceeded 8 minutes; stopping it so CI can upload evidence.", flush=True)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(test.pid, sig)
+        except ProcessLookupError:
+            break
+        if sig == signal.SIGTERM:
+            try:
+                test.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
+    test.wait(timeout=5)
+    sys.exit(124)
+sys.exit(result if result >= 0 else 128 - result)
+PY
 fi
